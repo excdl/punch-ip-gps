@@ -269,7 +269,7 @@
       return true;
     }
 
-    async function fetchJson(url, options = {}, timeoutMs = 5000) {
+    async function fetchJson(url, options = {}, timeoutMs = 10000) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -301,7 +301,7 @@
         return;
       }
       try {
-        const result = await fetchJson(`${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(window.userId)}`, {}, 5000);
+        const result = await fetchJson(`${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(window.userId)}`, {}, 7000);
         window.allowRemote = result.allowed === true;
       } catch (error) {
         window.allowRemote = false;
@@ -400,7 +400,7 @@
       if (!window.userId) return;
       try {
         const date = getTodayString();
-        const result = await fetchJson(`${API_ENDPOINT}?action=getToday&userId=${encodeURIComponent(window.userId)}&date=${encodeURIComponent(date)}`, {}, 5000);
+        const result = await fetchJson(`${API_ENDPOINT}?action=getToday&userId=${encodeURIComponent(window.userId)}&date=${encodeURIComponent(date)}`, {}, 8000);
         const data = Array.isArray(result) ? result : (Array.isArray(result.data) ? result.data : []);
         sessionStorage.setItem("cached_today_records", JSON.stringify(data));
         renderRecords(data);
@@ -412,20 +412,10 @@
       }
     }
 
-    /**
-     * 💡 優化後：具備自動重試機制 (Retry) 與完整除錯日誌的 LINE Flex 訊息發送函式
-     * @param {Object} record 打卡紀錄資訊
-     * @param {number} retries 剩餘重試次數 (預設 2 次)
-     */
-    async function sendSelfMessage(record, retries = 2) {
-      if (typeof liff === "undefined" || !liff.isInClient()) {
-        console.warn("目前不在 LINE 應用程式內 (LIFF Client)，無法使用 liff.sendMessages() 發送通知。");
-        return false;
-      }
-
-      const headerColor = record.status === "下班" ? "#2ecc71" : "#3498db";
-
+    async function sendSelfMessage(record) {
       try {
+        if (!window.liff || !liff.isInClient()) return;
+        const headerColor = record.status === "下班" ? "#2ecc71" : "#3498db";
         await liff.sendMessages([{
           type: "flex",
           altText: `【打卡通知】${record.status}成功`,
@@ -446,16 +436,7 @@
             }
           }
         }]);
-        console.log("LINE 打卡通知訊息發送成功");
-        return true;
-      } catch (error) {
-        console.error(`LINE 訊息傳送失敗（剩餘重試次數: ${retries}）:`, error);
-        if (retries > 0) {
-          await new Promise(resolve => setTimeout(resolve, 1000));
-          return sendSelfMessage(record, retries - 1);
-        }
-        return false;
-      }
+      } catch (error) {}
     }
 
     function showClockResult(apiData, status, isMakeup) {
@@ -510,82 +491,39 @@
         }
 
         const payload = { userId: window.userId, displayName: window.userName, status, ip, lat, lng, customDate, customTime, isMakeup };
-        
         const apiData = await fetchJson(API_ENDPOINT, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify(payload)
-        }, 5000);
+        }, 12000);
 
-        const message = String(apiData?.message || "");
-        const code = String(apiData?.code || "");
-
-        const isMaxLimit = code === "MAX_LIMIT" || message.includes("上限");
-        const isExplicitFail = apiData.success === false || message.includes("失敗") || message.includes("錯誤");
-
-        if (isMaxLimit || isExplicitFail) {
-          clearInterval(loadingTimer);
-          stopLoading();
-          Swal.fire({
-            icon: "warning",
-            title: isMaxLimit ? "已達打卡上限" : "打卡提示",
-            html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(message || "打卡失敗，請稍後再試")}</div>`,
-            confirmButtonText: "確定",
-            customClass: { popup: "custom-swal-popup" }
-          });
-          return;
-        }
-
-        if (!apiData) {
-          throw new Error("伺服器無回應");
+        if (!apiData || apiData.success !== true) {
+          throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
 
         updateLoading(1, loading.circumference);
         clearInterval(loadingTimer);
         stopLoading();
 
-        const successDate = apiData.date || getTodayString();
-        const successTime = apiData.time || new Date().toLocaleTimeString("zh-TW", { hour12: false });
+        showClockResult(apiData, status, isMakeup);
 
-        showClockResult({ date: successDate, time: successTime }, status, isMakeup);
-
-        // 🛡️ 背景發送 LINE 訊息（帶自動重試機制）
         sendSelfMessage({
-          userName: window.userName, status, date: successDate, time: successTime,
+          userName: window.userName, status, date: apiData.date, time: apiData.time,
           netType: window.allowRemote ? "異地打卡(GPS)" : "公司網路"
-        }).catch(err => {
-          console.warn("背景發送 LINE 訊息最終失敗:", err);
-        });
+        }).catch(() => {});
 
         setTimeout(() => { updateTodayRecords(); }, 300);
 
       } catch (error) {
-        console.warn("打卡逾時或連線中斷，啟動 5 秒逾時強制成功機制:", error);
-
         clearInterval(loadingTimer);
         stopLoading();
-
-        const now = new Date();
-        const fallbackDate = getTodayString();
-        const fallbackTime = now.toLocaleTimeString("zh-TW", { hour12: false });
-
-        const successData = {
-          date: fallbackDate,
-          time: fallbackTime
-        };
-
-        showClockResult(successData, status, isMakeup);
-
-        // 🛡️ 逾時 Fallback 強制成功時，同步啟動重試機制發送 LINE 通知
-        sendSelfMessage({
-          userName: window.userName, status, date: fallbackDate, time: fallbackTime,
-          netType: window.allowRemote ? "異地打卡(GPS)" : "公司網路"
-        }).catch(err => {
-          console.warn("背景發送 LINE 訊息（逾時 Fallback）最終失敗:", err);
+        Swal.fire({
+          icon: "error",
+          title: "打卡失敗",
+          html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(error.message || "網路連線異常")}</div>`,
+          confirmButtonText: "確定",
+          customClass: { popup: "custom-swal-popup" }
         });
-
-        setTimeout(() => { updateTodayRecords(); }, 500);
-
       } finally {
         clearInterval(loadingTimer);
         window.isSubmitting = false;
