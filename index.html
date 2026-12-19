@@ -158,7 +158,9 @@
       border: none;
     }
 
-    /* SweetAlert */
+    /* SweetAlert（用 CSS 縮短動畫至 0.08s，兼顧秒開且不破壞 Swal.close()） */
+    .swal2-show { animation-duration: 0.08s !important; }
+    .swal2-hide { animation-duration: 0.08s !important; }
     .swal2-popup.custom-swal-popup {
       border-radius: 20px !important;
       padding: 24px !important;
@@ -264,7 +266,7 @@
     <button id="btnApprove">查看｜簽核</button>
   </div>
 
-  <!-- 畫面骨架與字體完成後才引入並執行 SDK，確保 0ms 首屏渲染 -->
+  <!-- 畫面骨架完成後再引入並執行 SDK，確保 0ms 首屏渲染 -->
   <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <script>
     const API_ENDPOINT = "https://script.google.com/macros/s/AKfycbzpz7vYxivNoQp4AnWEjXeUCN0PUDiu7sPlGm78Z5C6kJ5jfEEqV5Xn-SMUiQO_Fdgv/exec";
@@ -286,7 +288,6 @@
     const btnApprove = document.getElementById("btnApprove");
     const loadingWrapper = document.getElementById("countdownWrapper");
     const loadingCircle = document.getElementById("circleProgress");
-    const loadingText = document.getElementById("countdownText");
 
     window.userId = "";
     window.userName = "";
@@ -510,7 +511,6 @@
     }
 
     async function fetchRemotePermission(uid, forceRefresh = false) {
-      // 優先消費 <head> t=0ms 時已搶先發射的請求
       if (!forceRefresh && window.__earlyRemoteUid === uid && window.__earlyRemotePromise) {
         const p = window.__earlyRemotePromise;
         window.__earlyRemotePromise = null;
@@ -556,7 +556,6 @@
       }
       return new Promise(resolve => {
         if (!navigator.geolocation) { resolve({ lat: "", lng: "" }); return; }
-        // 現場最多只等 800ms，確保秒打卡不被 GPS 卡住
         navigator.geolocation.getCurrentPosition(
           pos => {
             window.cachedGeo = { lat: pos.coords.latitude, lng: pos.coords.longitude, ts: Date.now() };
@@ -663,7 +662,7 @@
     function startLoading(status) {
       loadingWrapper.style.display = "flex";
       loadingWrapper.style.opacity = "1";
-      loadingText.textContent = status === "上班" ? "上班打卡中..." : "下班打卡中...";
+      document.getElementById("countdownText").textContent = status === "上班" ? "上班打卡中..." : "下班打卡中...";
       const radius = 50;
       const circumference = 2 * Math.PI * radius;
       loadingCircle.style.strokeDasharray = circumference;
@@ -759,7 +758,7 @@
       updateTodayRecords(true);
     }
 
-    // ====== LIFF 初始化與權限預檢 ======
+    // ====== LIFF 初始化與權限預檢（加上 2 秒保護避免卡死） ======
     async function initLiffOnce() {
       if (typeof liff === "undefined") {
         throw new Error("LIFF SDK 未載入");
@@ -781,10 +780,19 @@
       permCheckPromise = (async () => {
         if (typeof liff === "undefined" || !liff.permission || !liff.permission.query) return "unknown";
         try {
-          const perm = await liff.permission.query("chat_message.write");
+          const perm = await Promise.race([
+            liff.permission.query("chat_message.write"),
+            new Promise(r => setTimeout(() => r(null), 2000))
+          ]);
           if (perm && perm.state === "prompt" && liff.permission.requestAll) {
-            await liff.permission.requestAll();
-            const recheck = await liff.permission.query("chat_message.write");
+            await Promise.race([
+              liff.permission.requestAll(),
+              new Promise(r => setTimeout(r, 2000))
+            ]);
+            const recheck = await Promise.race([
+              liff.permission.query("chat_message.write"),
+              new Promise(r => setTimeout(() => r(null), 2000))
+            ]);
             return recheck ? recheck.state : "unknown";
           }
           return perm ? perm.state : "unknown";
@@ -926,115 +934,102 @@
 
     async function showClockResultAndSendMsg(apiData, status, isMakeup, msgRecord, earlyMsgPromise) {
       await ensureSwal();
+      if (typeof Swal === "undefined") return;
+
       const messages = buildFlexMessages(msgRecord);
       const canSharePicker = typeof liff !== "undefined" && window.liffInitialized && liff.isApiAvailable && liff.isApiAvailable("shareTargetPicker");
       const liffUrl = `https://liff.line.me/${LIFF_ID}`;
+      const timeHtml = `
+        <div style="font-size:16px;margin-top:8px;">
+          <strong>打卡時間：</strong><br>
+          <span style="color:#2980b9;font-size:18px;font-weight:bold;">${escapeHtml(apiData.date || "")} ${escapeHtml(apiData.time || "")}</span>
+        </div>
+      `;
 
-      if (typeof Swal !== "undefined") {
-        Swal.fire({
-          icon: "success",
-          title: isMakeup ? "🎉 補打卡成功！" : "🎉 打卡成功！",
-          html: `
-            <div style="font-size:16px;margin-top:8px;">
-              <strong>打卡時間：</strong><br>
-              <span style="color:#2980b9;font-size:18px;font-weight:bold;">${escapeHtml(apiData.date || "")} ${escapeHtml(apiData.time || "")}</span>
-            </div>
-            <div id="msgSendStatus" class="msg-status-box">
-              ⏳ 正在傳送 LINE 打卡通知...
-            </div>
-          `,
-          showConfirmButton: false,
-          allowOutsideClick: false,
-          allowEscapeKey: false,
-          showClass: { popup: "", backdrop: "" },
-          hideClass: { popup: "", backdrop: "" },
-          backdrop: "rgba(0,0,0,0.45)",
-          customClass: { popup: "custom-swal-popup" }
-        });
-      }
+      Swal.fire({
+        icon: "success",
+        title: isMakeup ? "🎉 補打卡成功！" : "🎉 打卡成功！",
+        html: `${timeHtml}<div id="msgSendStatus" class="msg-status-box">⏳ 正在傳送 LINE 打卡通知...</div>`,
+        showConfirmButton: false,
+        allowOutsideClick: false,
+        allowEscapeKey: false,
+        backdrop: "rgba(0,0,0,0.45)",
+        customClass: { popup: "custom-swal-popup" }
+      });
 
       const res = await earlyMsgPromise;
-      const statusBox = document.getElementById("msgSendStatus");
+      if (!Swal.isVisible()) return;
 
+      // ★ 成功時絕不呼叫 Swal.update()，直接改 DOM 後自動關閉，避免 SweetAlert2 把文字洗回「⏳ 正在傳送...」
       if (res.sent) {
+        const statusBox = document.getElementById("msgSendStatus");
         if (statusBox) {
           statusBox.style.background = "#ecfdf5";
           statusBox.style.color = "#047857";
           statusBox.innerHTML = "✅ LINE 打卡通知已送出";
         }
-        if (typeof Swal !== "undefined") {
-          Swal.update({ allowOutsideClick: true, allowEscapeKey: true });
-          setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 800);
-        }
+        setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 800);
         return;
       }
+
+      // 失敗／非聊天室情境：把新 html 一起交給 Swal.update() 渲染後，再綁定按鈕事件
+      let statusBoxHtml = "";
+      let confirmText = "關閉";
 
       if (res.reason === "not_in_client" || res.reason === "no_chat_context") {
-        if (statusBox) {
-          statusBox.style.background = "#fef3c7";
-          statusBox.style.color = "#92400e";
-          statusBox.innerHTML = `
+        confirmText = "確定";
+        statusBoxHtml = `
+          <div id="msgSendStatus" class="msg-status-box" style="background:#fef3c7;color:#92400e;">
             ℹ️ 目前非從 LINE 聊天室開啟，無法自動回傳至對話<br>
             ${canSharePicker ? `<button id="btnFallbackShare" class="btn-fallback-msg">📤 選擇聊天室傳送通知</button>` : `<a href="${liffUrl}" class="btn-fallback-msg">💬 於 LINE 開啟</a>`}
-          `;
-          bindShareFallback(statusBox, messages);
-        }
-        if (typeof Swal !== "undefined") {
-          Swal.update({ showConfirmButton: true, confirmButtonText: "確定", allowOutsideClick: true, allowEscapeKey: true });
-        }
-        return;
-      }
-
-      if (res.reason === "permission_denied") {
-        if (statusBox) {
-          statusBox.style.background = "#fef2f2";
-          statusBox.style.color = "#b91c1c";
-          statusBox.innerHTML = `
+          </div>`;
+      } else if (res.reason === "permission_denied") {
+        statusBoxHtml = `
+          <div id="msgSendStatus" class="msg-status-box" style="background:#fef2f2;color:#b91c1c;">
             ⚠️ 您尚未允許「傳送訊息至聊天室」權限（打卡已成功記錄）<br>
             ${canSharePicker ? `<button id="btnFallbackShare" class="btn-fallback-msg">📤 手動選擇聊天室傳送</button>` : ""}
-          `;
-          bindShareFallback(statusBox, messages);
-        }
-        if (typeof Swal !== "undefined") {
-          Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true, allowEscapeKey: true });
-        }
-        return;
-      }
-
-      if (statusBox) {
+          </div>`;
+      } else {
         const errCode = res.error && (res.error.code || res.error.message)
           ? `（${escapeHtml(res.error.code || res.error.message)}）`
           : "";
-        statusBox.style.background = "#fef2f2";
-        statusBox.style.color = "#b91c1c";
-        statusBox.innerHTML = `
-          ⚠️ LINE 通知傳送失敗，打卡已成功記錄${errCode}<br>
-          <button id="btnRetryLineMsg" class="btn-retry-msg">重試傳送通知</button>
-          ${canSharePicker ? ` <button id="btnFallbackShare" class="btn-fallback-msg">選擇聊天室傳送</button>` : ""}
-        `;
-        const retryBtn = document.getElementById("btnRetryLineMsg");
-        if (retryBtn) {
-          retryBtn.onclick = async () => {
-            retryBtn.disabled = true;
-            retryBtn.textContent = "傳送中...";
-            const retryRes = await sendSelfMessageWithRetry(msgRecord, 2);
-            if (retryRes.sent) {
-              statusBox.style.background = "#ecfdf5";
-              statusBox.style.color = "#047857";
-              statusBox.innerHTML = "✅ LINE 打卡通知已送出";
-              setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 800);
-            } else {
-              retryBtn.disabled = false;
-              retryBtn.textContent = "重試傳送通知";
-            }
-          };
-        }
-        bindShareFallback(statusBox, messages);
+        statusBoxHtml = `
+          <div id="msgSendStatus" class="msg-status-box" style="background:#fef2f2;color:#b91c1c;">
+            ⚠️ LINE 通知傳送失敗，打卡已成功記錄${errCode}<br>
+            <button id="btnRetryLineMsg" class="btn-retry-msg">重試傳送通知</button>
+            ${canSharePicker ? ` <button id="btnFallbackShare" class="btn-fallback-msg">選擇聊天室傳送</button>` : ""}
+          </div>`;
       }
 
-      if (typeof Swal !== "undefined") {
-        Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true, allowEscapeKey: true });
+      Swal.update({
+        html: `${timeHtml}${statusBoxHtml}`,
+        showConfirmButton: true,
+        confirmButtonText: confirmText,
+        allowOutsideClick: true,
+        allowEscapeKey: true
+      });
+
+      const statusBox = document.getElementById("msgSendStatus");
+      if (!statusBox) return;
+
+      const retryBtn = document.getElementById("btnRetryLineMsg");
+      if (retryBtn) {
+        retryBtn.onclick = async () => {
+          retryBtn.disabled = true;
+          retryBtn.textContent = "傳送中...";
+          const retryRes = await sendSelfMessageWithRetry(msgRecord, 2);
+          if (retryRes.sent) {
+            statusBox.style.background = "#ecfdf5";
+            statusBox.style.color = "#047857";
+            statusBox.innerHTML = "✅ LINE 打卡通知已送出";
+            setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 800);
+          } else {
+            retryBtn.disabled = false;
+            retryBtn.textContent = "重試傳送通知";
+          }
+        };
       }
+      bindShareFallback(statusBox, messages);
     }
 
     async function performClockIn(status, customDate = "", customTime = "", isMakeup = false) {
@@ -1046,13 +1041,13 @@
 
       if (!window.userId) {
         await ensureSwal();
-        Swal.fire({ icon: "warning", title: "提示", text: "尚未取得 LINE 使用者資訊，請稍候再試。", confirmButtonText: "確定", showClass: { popup: "" }, hideClass: { popup: "" }, customClass: { popup: "custom-swal-popup" } });
+        Swal.fire({ icon: "warning", title: "提示", text: "尚未取得 LINE 使用者資訊，請稍候再試。", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
         return;
       }
 
       if (!window.userReady && !isMakeup) {
         await ensureSwal();
-        Swal.fire({ icon: "warning", title: "目前無法打卡", text: "目前為無效打卡區或系統尚未就緒，無法打卡！", confirmButtonText: "確定", showClass: { popup: "" }, hideClass: { popup: "" }, customClass: { popup: "custom-swal-popup" } });
+        Swal.fire({ icon: "warning", title: "目前無法打卡", text: "目前為無效打卡區或系統尚未就緒，無法打卡！", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
         return;
       }
 
@@ -1103,7 +1098,6 @@
           throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
 
-        // ★ API 成功瞬間：立刻平行送出 LIFF 訊息，同時關閉遮罩秒跳「打卡成功」字卡
         const msgRecord = {
           userName: window.userName,
           status,
@@ -1134,8 +1128,6 @@
           title: "打卡失敗",
           html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(error.message || "網路連線異常")}</div>`,
           confirmButtonText: "確定",
-          showClass: { popup: "" },
-          hideClass: { popup: "" },
           customClass: { popup: "custom-swal-popup" }
         });
       } finally {
@@ -1168,7 +1160,7 @@
       }
     });
 
-    // ====== 頁面初始化（極速秒開路徑） ======
+    // ====== 頁面初始化 ======
     function bootstrap() {
       statusInfo.textContent = "系統初始化中...";
       statusInfo.style.background = "#95a5a6";
@@ -1180,7 +1172,6 @@
       let earlyInitPromise = null;
 
       if (cachedUid) {
-        // 平行同時驗證打卡區與更新今日紀錄，互不卡關
         earlyInitPromise = Promise.allSettled([updateStatus(false), updateTodayRecords(false)]);
       } else {
         preloadIP(false);
@@ -1197,13 +1188,11 @@
           window.liffInitFailed = false;
 
           if (cachedUid) {
-            // ★ 有快取帳號：不等 getProfile() 往返，直接通知按鈕可依打卡區解鎖！
             syncButtonsState();
             if (liff.isInClient()) {
               ensureChatWritePermission().catch(() => {});
             }
 
-            // 背景靜默更新最新暱稱，並防呆核對是否更換帳號
             liff.getProfile().then(async profile => {
               const newUid = profile.userId;
               const newName = profile.displayName || "使用者";
@@ -1223,7 +1212,6 @@
             return true;
           }
 
-          // 首次開啟（無快取）
           const profile = await liff.getProfile();
           window.userId = profile.userId;
           window.userName = profile.displayName || "使用者";
