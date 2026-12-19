@@ -6,6 +6,7 @@
   <title>智能打卡系統</title>
 
   <!-- 預先建立連線，大幅縮短 DNS + TLS 握手時間 -->
+  <link rel="preconnect" href="https://1.1.1.1" crossorigin>
   <link rel="preconnect" href="https://static.line-scdn.net" crossorigin>
   <link rel="preconnect" href="https://script.google.com" crossorigin>
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
@@ -14,9 +15,29 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="dns-prefetch" href="https://api.line.me">
 
-  <!-- SweetAlert2 非首次渲染必要，使用 defer 避免阻塞頁面秒開 -->
+  <!-- 預先背景下載 LIFF SDK，不阻塞畫面初次繪製 -->
+  <link rel="preload" href="https://static.line-scdn.net/liff/edge/2/sdk.js" as="script">
   <script defer src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+
+  <!-- t=0ms：不等 DOM 與外部腳本下載，立刻喚醒 GAS 並搶發權限檢查 -->
+  <script>
+    (function() {
+      var api = "https://script.google.com/macros/s/AKfycbyBsvjs5SEXjCFYMaW-9GRF2oi7dNf6EU61N-TWtC6QmmTwBSqgS9XVCHqQdGCsL5FA/exec";
+      var uid = "";
+      try { uid = localStorage.getItem("cached_userId") || ""; } catch (_) {}
+      if (uid) {
+        window.__earlyRemoteUid = uid;
+        window.__earlyRemotePromise = fetch(
+          api + "?action=checkRemote&userId=" + encodeURIComponent(uid) + "&_t=" + Date.now(),
+          { cache: "no-store" }
+        )
+          .then(function(r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+          .catch(function() { return null; });
+      } else {
+        fetch(api + "?action=ping&_t=" + Date.now(), { cache: "no-store" }).catch(function() {});
+      }
+    })();
+  </script>
 
   <style>
     * { box-sizing: border-box; }
@@ -50,7 +71,7 @@
       border-radius: 25px;
       text-align: center;
       min-width: 180px;
-      transition: background 0.2s;
+      transition: background 0.15s;
       cursor: pointer;
       user-select: none;
     }
@@ -64,7 +85,7 @@
       border: none;
       cursor: pointer;
       color: white;
-      transition: transform 0.1s, opacity 0.2s;
+      transition: transform 0.08s, opacity 0.15s;
     }
     .buttons-container button:active:not(:disabled) { transform: scale(0.97); }
     #btnStart { background: linear-gradient(135deg, #ff9f43, #ee5253); }
@@ -194,18 +215,18 @@
       inset: 0;
       width: 100vw;
       height: 100vh;
-      background: rgba(255,255,255,0.92);
+      background: rgba(255,255,255,0.9);
       z-index: 999999;
       flex-direction: column;
       justify-content: center;
       align-items: center;
-      backdrop-filter: blur(3px);
+      backdrop-filter: blur(2px);
     }
     #circleProgress {
       fill: none;
       stroke-width: 12;
       stroke-linecap: round;
-      transition: stroke-dashoffset 0.1s linear;
+      transition: stroke-dashoffset 0.08s linear;
     }
     #countdownText { margin-top: 15px; font-size: 17px; font-weight: bold; color: #2c3e50; text-align: center; }
     .loading-sub { margin-top: 8px; font-size: 13px; color: #7f8c8d; }
@@ -243,6 +264,8 @@
     <button id="btnApprove">查看｜簽核</button>
   </div>
 
+  <!-- 畫面骨架與字體完成後才引入並執行 SDK，確保 0ms 首屏渲染 -->
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <script>
     const API_ENDPOINT = "https://script.google.com/macros/s/AKfycbzpz7vYxivNoQp4AnWEjXeUCN0PUDiu7sPlGm78Z5C6kJ5jfEEqV5Xn-SMUiQO_Fdgv/exec";
     const COMPANY_IPS  = ["220.134.112.245", "114.34.60.48", "27.247.0.222"];
@@ -279,8 +302,6 @@
     window.liffReadyPromise = null;
 
     let ipInflightPromise = null;
-    let prefetchedRemoteUid = "";
-    let prefetchedRemotePromise = null;
     let permCheckPromise = null;
     let statusReqSeq = 0;
     let statusAppliedSeq = 0;
@@ -293,7 +314,6 @@
     updateDateTime();
     setInterval(updateDateTime, 1000);
 
-    // 統一管理按鈕狀態：必須同時滿足「LIFF 就緒」且「打卡區驗證通過」才解鎖
     function syncButtonsState() {
       if (window.isSubmitting) {
         btnStart.disabled = true;
@@ -365,7 +385,7 @@
       return null;
     }
 
-    // ====== 極速雙節點 IPv4 競速 + 請求去重 ======
+    // ====== 三節點極速 IPv4 競速（1.1.1.1 免 DNS 15~30ms + icanhazip + ipify） ======
     async function preloadIP(forceRefresh = false) {
       if (!forceRefresh) {
         const cached = getCachedIP(false);
@@ -379,34 +399,51 @@
       ipInflightPromise = (async () => {
         const c1 = new AbortController();
         const c2 = new AbortController();
+        const c3 = new AbortController();
         const masterTimeout = setTimeout(() => {
           c1.abort();
           c2.abort();
+          c3.abort();
         }, 2500);
 
         const ipv4Regex = /^\d{1,3}(\.\d{1,3}){3}$/;
+        const ts = Date.now();
 
-        const fromIcanhaz = fetch("https://ipv4.icanhazip.com/", { signal: c1.signal, cache: "no-store" })
+        const fromCloudflare = fetch(`https://1.1.1.1/cdn-cgi/trace?_t=${ts}`, { signal: c1.signal })
+          .then(async res => {
+            if (!res.ok) throw new Error("cf trace HTTP error");
+            const text = await res.text();
+            const match = text.match(/^ip=(.+)$/m);
+            const ip = match ? match[1].trim() : "";
+            if (!ipv4Regex.test(ip)) throw new Error("invalid ipv4");
+            c2.abort();
+            c3.abort();
+            return ip;
+          });
+
+        const fromIcanhaz = fetch(`https://ipv4.icanhazip.com/?_t=${ts}`, { signal: c2.signal, cache: "no-store" })
           .then(async res => {
             if (!res.ok) throw new Error("icanhazip HTTP error");
             const ip = (await res.text()).trim();
             if (!ipv4Regex.test(ip)) throw new Error("invalid ipv4");
-            c2.abort();
+            c1.abort();
+            c3.abort();
             return ip;
           });
 
-        const fromIpify = fetch(`https://api.ipify.org?format=json&_t=${Date.now()}`, { signal: c2.signal, cache: "no-store" })
+        const fromIpify = fetch(`https://api.ipify.org?format=json&_t=${ts}`, { signal: c3.signal, cache: "no-store" })
           .then(async res => {
             if (!res.ok) throw new Error("ipify HTTP error");
             const data = await res.json();
             const ip = String(data.ip || "").trim();
             if (!ipv4Regex.test(ip)) throw new Error("invalid ipv4");
             c1.abort();
+            c2.abort();
             return ip;
           });
 
         try {
-          const ip = await Promise.any([fromIcanhaz, fromIpify]);
+          const ip = await Promise.any([fromCloudflare, fromIcanhaz, fromIpify]);
           clearTimeout(masterTimeout);
           window.currentIP = ip;
           try {
@@ -473,10 +510,14 @@
     }
 
     async function fetchRemotePermission(uid, forceRefresh = false) {
-      if (!forceRefresh && prefetchedRemoteUid === uid && prefetchedRemotePromise) {
-        const p = prefetchedRemotePromise;
-        prefetchedRemotePromise = null;
-        return p;
+      // 優先消費 <head> t=0ms 時已搶先發射的請求
+      if (!forceRefresh && window.__earlyRemoteUid === uid && window.__earlyRemotePromise) {
+        const p = window.__earlyRemotePromise;
+        window.__earlyRemotePromise = null;
+        const earlyRes = await p;
+        if (earlyRes && typeof earlyRes === "object" && "allowed" in earlyRes) {
+          return earlyRes;
+        }
       }
 
       const doFetch = () => {
@@ -488,7 +529,7 @@
       try {
         return await doFetch();
       } catch (err) {
-        await new Promise(r => setTimeout(r, 400));
+        await new Promise(r => setTimeout(r, 350));
         return await doFetch();
       }
     }
@@ -515,13 +556,14 @@
       }
       return new Promise(resolve => {
         if (!navigator.geolocation) { resolve({ lat: "", lng: "" }); return; }
+        // 現場最多只等 800ms，確保秒打卡不被 GPS 卡住
         navigator.geolocation.getCurrentPosition(
           pos => {
             window.cachedGeo = { lat: pos.coords.latitude, lng: pos.coords.longitude, ts: Date.now() };
             resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
           },
           () => resolve({ lat: "", lng: "" }),
-          { timeout: 1800, enableHighAccuracy: false, maximumAge: GEO_TTL_MS }
+          { timeout: 800, enableHighAccuracy: false, maximumAge: GEO_TTL_MS }
         );
       });
     }
@@ -726,10 +768,9 @@
         try {
           await liff.init({ liffId: LIFF_ID });
         } catch (err) {
-          await new Promise(r => setTimeout(r, 250));
+          await new Promise(r => setTimeout(r, 200));
           await liff.init({ liffId: LIFF_ID });
         }
-        if (liff.ready) await liff.ready;
         window.liffInitialized = true;
       }
       return true;
@@ -829,7 +870,7 @@
       }
 
       const messages = buildFlexMessages(record);
-      const retryDelays = [150, 400, 800];
+      const retryDelays = [120, 350, 700];
       let lastErr = null;
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -840,7 +881,6 @@
           lastErr = err;
           console.warn(`LINE Flex 訊息第 ${attempt + 1} 次傳送失敗:`, err);
 
-          // 僅在第一次發送失敗時檢查權限，平常不浪費時間多問一次
           if (attempt === 0) {
             const state = await ensureChatWritePermission();
             if (state === "unavailable") {
@@ -849,7 +889,6 @@
           }
 
           if (attempt === maxRetries) {
-            // 最後一次重試改用純文字降級備援
             try {
               await liff.sendMessages(buildTextMessages(record));
               return { sent: true, fallback: "text" };
@@ -858,7 +897,7 @@
               console.warn("LINE 純文字備援訊息也失敗:", textErr);
             }
           } else {
-            const delay = retryDelays[attempt] || 600;
+            const delay = retryDelays[attempt] || 500;
             await new Promise(r => setTimeout(r, delay));
           }
         }
@@ -877,7 +916,7 @@
             statusBox.style.background = "#ecfdf5";
             statusBox.style.color = "#047857";
             statusBox.innerHTML = "✅ 已透過選擇聊天室送出打卡通知";
-            setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 1000);
+            setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 800);
           }
         } catch (err) {
           console.warn("shareTargetPicker 失敗:", err);
@@ -907,7 +946,9 @@
           showConfirmButton: false,
           allowOutsideClick: false,
           allowEscapeKey: false,
-          backdrop: "rgba(0,0,0,0.5)",
+          showClass: { popup: "", backdrop: "" },
+          hideClass: { popup: "", backdrop: "" },
+          backdrop: "rgba(0,0,0,0.45)",
           customClass: { popup: "custom-swal-popup" }
         });
       }
@@ -921,7 +962,10 @@
           statusBox.style.color = "#047857";
           statusBox.innerHTML = "✅ LINE 打卡通知已送出";
         }
-        setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 1000);
+        if (typeof Swal !== "undefined") {
+          Swal.update({ allowOutsideClick: true, allowEscapeKey: true });
+          setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 800);
+        }
         return;
       }
 
@@ -936,7 +980,7 @@
           bindShareFallback(statusBox, messages);
         }
         if (typeof Swal !== "undefined") {
-          Swal.update({ showConfirmButton: true, confirmButtonText: "確定", allowOutsideClick: true });
+          Swal.update({ showConfirmButton: true, confirmButtonText: "確定", allowOutsideClick: true, allowEscapeKey: true });
         }
         return;
       }
@@ -952,7 +996,7 @@
           bindShareFallback(statusBox, messages);
         }
         if (typeof Swal !== "undefined") {
-          Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true });
+          Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true, allowEscapeKey: true });
         }
         return;
       }
@@ -978,7 +1022,7 @@
               statusBox.style.background = "#ecfdf5";
               statusBox.style.color = "#047857";
               statusBox.innerHTML = "✅ LINE 打卡通知已送出";
-              setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 1000);
+              setTimeout(() => { if (typeof Swal !== "undefined" && Swal.isVisible()) Swal.close(); }, 800);
             } else {
               retryBtn.disabled = false;
               retryBtn.textContent = "重試傳送通知";
@@ -989,7 +1033,7 @@
       }
 
       if (typeof Swal !== "undefined") {
-        Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true });
+        Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true, allowEscapeKey: true });
       }
     }
 
@@ -1002,13 +1046,13 @@
 
       if (!window.userId) {
         await ensureSwal();
-        Swal.fire({ icon: "warning", title: "提示", text: "尚未取得 LINE 使用者資訊，請稍候再試。", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+        Swal.fire({ icon: "warning", title: "提示", text: "尚未取得 LINE 使用者資訊，請稍候再試。", confirmButtonText: "確定", showClass: { popup: "" }, hideClass: { popup: "" }, customClass: { popup: "custom-swal-popup" } });
         return;
       }
 
       if (!window.userReady && !isMakeup) {
         await ensureSwal();
-        Swal.fire({ icon: "warning", title: "目前無法打卡", text: "目前為無效打卡區或系統尚未就緒，無法打卡！", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+        Swal.fire({ icon: "warning", title: "目前無法打卡", text: "目前為無效打卡區或系統尚未就緒，無法打卡！", confirmButtonText: "確定", showClass: { popup: "" }, hideClass: { popup: "" }, customClass: { popup: "custom-swal-popup" } });
         return;
       }
 
@@ -1018,9 +1062,9 @@
       const loading = startLoading(status);
       let loadingProgress = 0;
       const loadingTimer = setInterval(() => {
-        loadingProgress = Math.min(loadingProgress + 0.05, 0.9);
+        loadingProgress = Math.min(loadingProgress + 0.06, 0.9);
         updateLoading(loadingProgress, loading.circumference);
-      }, 90);
+      }, 80);
 
       try {
         const ip = await preloadIP(false);
@@ -1059,7 +1103,7 @@
           throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
 
-        // ★ API 成功當下：立刻平行送出 LIFF 訊息，同時直接關閉遮罩並彈出「打卡成功」字卡
+        // ★ API 成功瞬間：立刻平行送出 LIFF 訊息，同時關閉遮罩秒跳「打卡成功」字卡
         const msgRecord = {
           userName: window.userName,
           status,
@@ -1069,7 +1113,6 @@
         };
         const earlyMsgPromise = sendSelfMessageWithRetry(msgRecord, 3);
 
-        updateLoading(1, loading.circumference);
         clearInterval(loadingTimer);
         stopLoading();
 
@@ -1091,6 +1134,8 @@
           title: "打卡失敗",
           html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(error.message || "網路連線異常")}</div>`,
           confirmButtonText: "確定",
+          showClass: { popup: "" },
+          hideClass: { popup: "" },
           customClass: { popup: "custom-swal-popup" }
         });
       } finally {
@@ -1123,7 +1168,7 @@
       }
     });
 
-    // ====== 頁面初始化 ======
+    // ====== 頁面初始化（極速秒開路徑） ======
     function bootstrap() {
       statusInfo.textContent = "系統初始化中...";
       statusInfo.style.background = "#95a5a6";
@@ -1132,18 +1177,12 @@
       loadUserFromCache();
 
       const cachedUid = window.userId;
-      let earlyStatusPromise = null;
+      let earlyInitPromise = null;
 
       if (cachedUid) {
-        const cachedIp = getCachedIP(false);
-        const alreadyCompany = cachedIp && COMPANY_IPS.includes(cachedIp);
-        if (!alreadyCompany) {
-          prefetchedRemoteUid = cachedUid;
-          prefetchedRemotePromise = fetchRemotePermission(cachedUid, false);
-        }
-        earlyStatusPromise = updateStatus(false).then(() => updateTodayRecords(false));
+        // 平行同時驗證打卡區與更新今日紀錄，互不卡關
+        earlyInitPromise = Promise.allSettled([updateStatus(false), updateTodayRecords(false)]);
       } else {
-        fetch(`${API_ENDPOINT}?action=ping&_t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
         preloadIP(false);
       }
 
@@ -1155,11 +1194,38 @@
             return false;
           }
 
-          const profile = await liff.getProfile();
-          const newUid = profile.userId;
-          const uidChanged = cachedUid !== newUid;
+          window.liffInitFailed = false;
 
-          window.userId = newUid;
+          if (cachedUid) {
+            // ★ 有快取帳號：不等 getProfile() 往返，直接通知按鈕可依打卡區解鎖！
+            syncButtonsState();
+            if (liff.isInClient()) {
+              ensureChatWritePermission().catch(() => {});
+            }
+
+            // 背景靜默更新最新暱稱，並防呆核對是否更換帳號
+            liff.getProfile().then(async profile => {
+              const newUid = profile.userId;
+              const newName = profile.displayName || "使用者";
+              window.userName = newName;
+              userInfo.textContent = `${newName} 您好`;
+              localStorage.setItem("cached_userName", newName);
+
+              if (newUid !== cachedUid) {
+                window.userId = newUid;
+                localStorage.setItem("cached_userId", newUid);
+                btnApprove.style.display = MANAGERS.includes(newUid) ? "block" : "none";
+                await Promise.allSettled([updateStatus(true), updateTodayRecords(true)]);
+              }
+            }).catch(() => {});
+
+            if (earlyInitPromise) await earlyInitPromise;
+            return true;
+          }
+
+          // 首次開啟（無快取）
+          const profile = await liff.getProfile();
+          window.userId = profile.userId;
           window.userName = profile.displayName || "使用者";
           userInfo.textContent = `${window.userName} 您好`;
           localStorage.setItem("cached_userId", window.userId);
@@ -1170,15 +1236,8 @@
             ensureChatWritePermission().catch(() => {});
           }
 
-          window.liffInitFailed = false;
           syncButtonsState();
-
-          if (uidChanged || !earlyStatusPromise) {
-            await updateStatus(false);
-            await updateTodayRecords(false);
-          } else {
-            await earlyStatusPromise;
-          }
+          await Promise.allSettled([updateStatus(false), updateTodayRecords(false)]);
           return true;
         } catch (error) {
           console.error("LIFF init error:", error);
