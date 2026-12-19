@@ -51,6 +51,8 @@
       text-align: center;
       min-width: 180px;
       transition: background 0.2s;
+      cursor: pointer;
+      user-select: none;
     }
     .buttons-container { display: flex; gap: 15px; width: 100%; }
     .buttons-container button {
@@ -212,7 +214,7 @@
 <body>
   <div class="card">
     <div id="userInfo">載入使用者資訊中...</div>
-    <div id="statusInfo">網路與定位初始化中…</div>
+    <div id="statusInfo" title="點擊重新檢查打卡區狀態">網路與定位初始化中…</div>
     <div id="dateTime">載入中…</div>
     <div class="buttons-container">
       <button id="btnStart" disabled>同步中…</button>
@@ -274,6 +276,11 @@
     window.liffReadyPromise = null;
 
     let ipInflightPromise = null;
+    let prefetchedRemoteUid = "";
+    let prefetchedRemotePromise = null;
+    let statusReqSeq = 0;
+    let statusAppliedSeq = 0;
+    let autoRecheckTimer = null;
     let lastVisibilityCheckTs = 0;
 
     function updateDateTime() {
@@ -290,7 +297,6 @@
       window.userReady = !locked;
     }
 
-    // 確保 SweetAlert2 (defer) 載入完成
     async function ensureSwal() {
       if (typeof Swal !== "undefined") return true;
       for (let i = 0; i < 40; i++) {
@@ -347,7 +353,7 @@
             return ip;
           });
 
-        const fromIpify = fetch("https://api.ipify.org?format=json", { signal: c2.signal, cache: "no-store" })
+        const fromIpify = fetch(`https://api.ipify.org?format=json&_t=${Date.now()}`, { signal: c2.signal, cache: "no-store" })
           .then(async res => {
             if (!res.ok) throw new Error("ipify HTTP error");
             const data = await res.json();
@@ -388,7 +394,6 @@
         btnApprove.style.display = MANAGERS.includes(window.userId) ? "block" : "none";
       }
 
-      // localStorage 保存當日紀錄，重開 LIFF 0ms 立即顯示
       try {
         const raw = localStorage.getItem(RECORDS_CACHE_KEY);
         if (raw) {
@@ -425,7 +430,28 @@
       }
     }
 
-    // 預先背景定位（僅在授權異地打卡時觸發，不阻塞打卡按鈕）
+    // 查詢異地授權（10秒逾時 + 自動重試 1 次 + 防 WebView HTTP 快取）
+    async function fetchRemotePermission(uid, forceRefresh = false) {
+      if (!forceRefresh && prefetchedRemoteUid === uid && prefetchedRemotePromise) {
+        const p = prefetchedRemotePromise;
+        prefetchedRemotePromise = null;
+        return p;
+      }
+
+      const doFetch = () => {
+        const url = `${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(uid)}` +
+                    (forceRefresh ? "&refresh=1" : "") + `&_t=${Date.now()}`;
+        return fetchJson(url, {}, 10000);
+      };
+
+      try {
+        return await doFetch();
+      } catch (err) {
+        await new Promise(r => setTimeout(r, 400));
+        return await doFetch();
+      }
+    }
+
     function prewarmGeoLocation() {
       if (!navigator.geolocation) return;
       if (window.cachedGeo && (Date.now() - window.cachedGeo.ts) < GEO_TTL_MS) return;
@@ -459,45 +485,90 @@
       });
     }
 
-    function applyStatusUI(isCompany, allowRemote) {
+    function scheduleAutoRecheck(delayMs) {
+      clearTimeout(autoRecheckTimer);
+      if (!window.userId || document.visibilityState !== "visible") return;
+      autoRecheckTimer = setTimeout(() => {
+        if (document.visibilityState === "visible" && window.userId && !window.isSubmitting) {
+          updateStatus(true);
+        }
+      }, delayMs);
+    }
+
+    function applyStatusUI(isCompany, allowRemote, isCheckError = false) {
       if (isCompany) {
+        clearTimeout(autoRecheckTimer);
         statusInfo.textContent = "有效打卡區";
         statusInfo.style.background = "#2ecc71";
         setButtonsLock(false, "上班", "下班");
       } else if (allowRemote) {
+        clearTimeout(autoRecheckTimer);
         statusInfo.textContent = "有效打卡區（異地）";
         statusInfo.style.background = "#2ecc71";
         setButtonsLock(false, "上班", "下班");
         prewarmGeoLocation();
+      } else if (isCheckError) {
+        // 連線或逾時失敗時不假報為「無效打卡區」，並每 3 秒自動重試
+        statusInfo.textContent = "權限檢查逾時，重試中…";
+        statusInfo.style.background = "#e67e22";
+        setButtonsLock(true, "同步中…", "同步中…");
+        scheduleAutoRecheck(3000);
       } else {
         statusInfo.textContent = "無效打卡區";
         statusInfo.style.background = "#e74c3c";
         setButtonsLock(true, "上班", "下班");
+        // 若管理員剛開啟異地打卡，停留頁面最慢 15 秒自動轉為有效打卡區
+        scheduleAutoRecheck(15000);
       }
     }
 
-    async function updateStatus(forceIpRefresh = false) {
-      const ip = await preloadIP(forceIpRefresh);
+    async function updateStatus(forceRefresh = false) {
+      const seq = ++statusReqSeq;
+      const ip = await preloadIP(forceRefresh);
+      if (seq < statusAppliedSeq) return;
+
       const isCompany = COMPANY_IPS.includes(ip);
       if (isCompany) {
+        statusAppliedSeq = seq;
         window.allowRemote = false;
-        applyStatusUI(true, false);
+        applyStatusUI(true, false, false);
         return;
       }
+
       if (!window.userId) {
         statusInfo.textContent = "等待 LINE 使用者資訊";
         statusInfo.style.background = "#95a5a6";
         setButtonsLock(true, "上班", "下班");
         return;
       }
+
+      let checkError = false;
       try {
-        const result = await fetchJson(`${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(window.userId)}`, {}, 6000);
+        const result = await fetchRemotePermission(window.userId, forceRefresh);
+        if (seq < statusAppliedSeq) return;
+        if (!result || typeof result !== "object") throw new Error("invalid response");
         window.allowRemote = result.allowed === true;
       } catch (error) {
-        window.allowRemote = false;
+        if (seq < statusAppliedSeq) return;
+        checkError = true;
       }
-      applyStatusUI(false, window.allowRemote);
+
+      statusAppliedSeq = seq;
+      applyStatusUI(false, window.allowRemote, checkError);
+
+      // 若開頁非強制檢查結果為 false，自動背景補發一次 refresh=1 確認無後端快取殘留
+      if (!forceRefresh && !checkError && !window.allowRemote) {
+        updateStatus(true);
+      }
     }
+
+    statusInfo.addEventListener("click", () => {
+      if (window.userId && !window.isSubmitting) {
+        statusInfo.textContent = "重新檢查中…";
+        statusInfo.style.background = "#95a5a6";
+        updateStatus(true);
+      }
+    });
 
     function startLoading(status) {
       loadingWrapper.style.display = "flex";
@@ -575,7 +646,7 @@
       try {
         const date = getTodayString();
         const url = `${API_ENDPOINT}?action=getToday&userId=${encodeURIComponent(window.userId)}&date=${encodeURIComponent(date)}` +
-                    (forceRefresh ? "&refresh=1" : "");
+                    (forceRefresh ? "&refresh=1" : "") + `&_t=${Date.now()}`;
         const result = await fetchJson(url, {}, 8000);
         const data = Array.isArray(result) ? result : (Array.isArray(result.data) ? result.data : []);
         saveTodayRecordsCache(window.userId, data);
@@ -607,7 +678,6 @@
         try {
           await liff.init({ liffId: LIFF_ID });
         } catch (err) {
-          // 瞬斷時自動重試一次 init
           await new Promise(r => setTimeout(r, 250));
           await liff.init({ liffId: LIFF_ID });
         }
@@ -669,7 +739,6 @@
     }
 
     async function sendSelfMessageWithRetry(record, maxRetries = 3) {
-      // 1. 確保 LIFF init 已經完全結束（解決秒打卡時 init 還沒好的競態問題）
       try {
         if (window.liffReadyPromise) {
           await window.liffReadyPromise;
@@ -694,9 +763,8 @@
         return { sent: false, reason: "no_chat_context", contextType: ctx.type };
       }
 
-      // 2. 若權限尚未確認，先請求 chat_message.write 授權
       const permState = await ensureChatWritePermission();
-      if (permState === "denied") {
+      if (permState === "unavailable") {
         return { sent: false, reason: "permission_denied" };
       }
 
@@ -712,10 +780,9 @@
           lastErr = err;
           console.warn(`LINE 訊息第 ${attempt + 1} 次傳送失敗:`, err);
 
-          // 若因未授權失敗，主動再次嘗試拉起授權畫面
           if (attempt === 0) {
             const state = await ensureChatWritePermission();
-            if (state === "denied") {
+            if (state === "unavailable") {
               return { sent: false, reason: "permission_denied", error: err };
             }
           }
@@ -802,7 +869,6 @@
         return;
       }
 
-      // 其他網路或系統異常：提供一鍵重試 + ShareTargetPicker 備援
       if (statusBox) {
         statusBox.style.background = "#fef2f2";
         statusBox.style.color = "#b91c1c";
@@ -932,7 +998,6 @@
         clearInterval(loadingTimer);
         stopLoading();
 
-        // 0ms 即時更新今日紀錄與快取
         if (Array.isArray(apiData.todayRecords)) {
           saveTodayRecordsCache(window.userId, apiData.todayRecords);
           renderRecords(apiData.todayRecords);
@@ -956,8 +1021,7 @@
       } finally {
         clearInterval(loadingTimer);
         window.isSubmitting = false;
-        // 直接依已知網路狀態 0ms 恢復按鈕，不額外發請求卡住介面
-        applyStatusUI(isCompany, window.allowRemote);
+        applyStatusUI(isCompany, window.allowRemote, false);
       }
     }
 
@@ -967,14 +1031,16 @@
       window.location.href = "https://script.google.com/macros/s/AKfycbyxXrvVxfgwrI-SdXM03QEYxEpG-xqyjVQcxdNz1IBK3DtFC-kUFjHhRaNtgXNU-Mdu/exec";
     };
 
-    // 切回視窗或網路恢復時，節流刷新 IP 與狀態
+    // 切回視窗或網路恢復時，自動刷新 IP 與打卡區狀態
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && window.userId && !window.isSubmitting) {
         const now = Date.now();
         if (now - lastVisibilityCheckTs > 3000) {
           lastVisibilityCheckTs = now;
-          updateStatus(false);
+          updateStatus(true);
         }
+      } else {
+        clearTimeout(autoRecheckTimer);
       }
     });
     window.addEventListener("online", () => {
@@ -983,9 +1049,9 @@
       }
     });
 
-    // ====== 頁面初始化（解析即平行啟動） ======
+    // ====== 頁面初始化（優先確認權限，不讓 getToday 阻塞 checkRemote） ======
     function bootstrap() {
-      statusInfo.textContent = "系統初始化中...";
+      statusInfo.textContent = "權限與網路確認中…";
       statusInfo.style.background = "#95a5a6";
       setButtonsLock(true, "同步中...", "同步中...");
 
@@ -993,15 +1059,18 @@
 
       const cachedUid = window.userId;
       let earlyStatusPromise = null;
-      let earlyRecordsPromise = null;
 
       if (cachedUid) {
-        // 已有使用者快取：立刻平行查詢 IP/區域 與 今日紀錄（getToday 會同時喚醒 GAS，省去重複 ping）
-        earlyStatusPromise = updateStatus(false);
-        earlyRecordsPromise = updateTodayRecords(false);
+        const cachedIp = getCachedIP(false);
+        const alreadyCompany = cachedIp && COMPANY_IPS.includes(cachedIp);
+        if (!alreadyCompany) {
+          // t=0ms 直接平行搶先發出 checkRemote，不等待 preloadIP，且暫不讓 getToday 搶 GAS 執行序
+          prefetchedRemoteUid = cachedUid;
+          prefetchedRemotePromise = fetchRemotePermission(cachedUid, false);
+        }
+        earlyStatusPromise = updateStatus(false).then(() => updateTodayRecords(false));
       } else {
-        // 首次使用無快取：先預熱 GAS 並競速抓 IP
-        fetch(`${API_ENDPOINT}?action=ping`, { cache: "no-store" }).catch(() => {});
+        fetch(`${API_ENDPOINT}?action=ping&_t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
         preloadIP(false);
       }
 
@@ -1024,15 +1093,15 @@
           localStorage.setItem("cached_userName", window.userName);
           btnApprove.style.display = MANAGERS.includes(window.userId) ? "block" : "none";
 
-          // 背景預先確認發送訊息權限（若尚未授權則在開頁時一次完成授權，打卡免中斷）
           if (liff.isInClient()) {
             ensureChatWritePermission().catch(() => {});
           }
 
           if (uidChanged || !earlyStatusPromise) {
-            await Promise.allSettled([updateStatus(false), updateTodayRecords(false)]);
+            await updateStatus(false);
+            await updateTodayRecords(false);
           } else {
-            await Promise.allSettled([earlyStatusPromise, earlyRecordsPromise]);
+            await earlyStatusPromise;
           }
           return true;
         } catch (error) {
