@@ -158,7 +158,7 @@
       border: none;
     }
 
-    /* SweetAlert（用 CSS 縮短動畫至 0.08s，兼顧秒開且不破壞 Swal.close()） */
+    /* SweetAlert */
     .swal2-show { animation-duration: 0.08s !important; }
     .swal2-hide { animation-duration: 0.08s !important; }
     .swal2-popup.custom-swal-popup {
@@ -210,25 +210,28 @@
       text-decoration: none;
     }
 
-    /* Loading */
+    /* Loading（移除高耗能 backdrop-filter 與衝突的 CSS transition，由 rAF 60fps 直驅） */
     #countdownWrapper {
       display: none;
       position: fixed;
       inset: 0;
       width: 100vw;
       height: 100vh;
-      background: rgba(255,255,255,0.9);
+      background: rgba(255,255,255,0.95);
       z-index: 999999;
       flex-direction: column;
       justify-content: center;
       align-items: center;
-      backdrop-filter: blur(2px);
+      transform: translateZ(0);
+    }
+    #countdownWrapper svg {
+      transform: translateZ(0);
     }
     #circleProgress {
       fill: none;
       stroke-width: 12;
       stroke-linecap: round;
-      transition: stroke-dashoffset 0.08s linear;
+      will-change: stroke-dashoffset;
     }
     #countdownText { margin-top: 15px; font-size: 17px; font-weight: bold; color: #2c3e50; text-align: center; }
     .loading-sub { margin-top: 8px; font-size: 13px; color: #7f8c8d; }
@@ -659,6 +662,7 @@
       }
     });
 
+    // ====== 60fps 漸近式圓圈進度（永遠不卡 90%，90ms 順滑滿圈收尾） ======
     function startLoading(status) {
       loadingWrapper.style.display = "flex";
       loadingWrapper.style.opacity = "1";
@@ -668,12 +672,48 @@
       loadingCircle.style.strokeDasharray = circumference;
       loadingCircle.style.strokeDashoffset = circumference;
       loadingCircle.style.stroke = status === "下班" ? "#2ecc71" : "#3498db";
-      return { circumference };
-    }
 
-    function updateLoading(progress, circumference) {
-      const safeProgress = Math.max(0, Math.min(1, progress));
-      loadingCircle.style.strokeDashoffset = circumference * (1 - safeProgress);
+      const startTime = performance.now();
+      let currentProgress = 0;
+      let rafId = 0;
+      let stopped = false;
+
+      function tick(now) {
+        if (stopped) return;
+        const elapsed = now - startTime;
+        currentProgress = 0.96 * (1 - Math.exp(-elapsed / 900));
+        loadingCircle.style.strokeDashoffset = circumference * (1 - currentProgress);
+        rafId = requestAnimationFrame(tick);
+      }
+      rafId = requestAnimationFrame(tick);
+
+      return {
+        finish() {
+          stopped = true;
+          cancelAnimationFrame(rafId);
+          return new Promise(resolve => {
+            const from = currentProgress;
+            const finStart = performance.now();
+            const duration = 90;
+            function finTick(now) {
+              const t = Math.min((now - finStart) / duration, 1);
+              const eased = 1 - Math.pow(1 - t, 2);
+              const p = from + (1 - from) * eased;
+              loadingCircle.style.strokeDashoffset = circumference * (1 - p);
+              if (t < 1) {
+                requestAnimationFrame(finTick);
+              } else {
+                resolve();
+              }
+            }
+            requestAnimationFrame(finTick);
+          });
+        },
+        cancel() {
+          stopped = true;
+          cancelAnimationFrame(rafId);
+        }
+      };
     }
 
     function stopLoading() {
@@ -960,7 +1000,6 @@
       const res = await earlyMsgPromise;
       if (!Swal.isVisible()) return;
 
-      // ★ 成功時絕不呼叫 Swal.update()，直接改 DOM 後自動關閉，避免 SweetAlert2 把文字洗回「⏳ 正在傳送...」
       if (res.sent) {
         const statusBox = document.getElementById("msgSendStatus");
         if (statusBox) {
@@ -972,7 +1011,6 @@
         return;
       }
 
-      // 失敗／非聊天室情境：把新 html 一起交給 Swal.update() 渲染後，再綁定按鈕事件
       let statusBoxHtml = "";
       let confirmText = "關閉";
 
@@ -1055,11 +1093,6 @@
       syncButtonsState();
 
       const loading = startLoading(status);
-      let loadingProgress = 0;
-      const loadingTimer = setInterval(() => {
-        loadingProgress = Math.min(loadingProgress + 0.06, 0.9);
-        updateLoading(loadingProgress, loading.circumference);
-      }, 80);
 
       try {
         const ip = await preloadIP(false);
@@ -1098,6 +1131,7 @@
           throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
 
+        // ★ API 成功瞬間：背景立刻送出 LIFF 訊息，同時讓圈圈 90ms 順滑補滿 100% 後不掉幀切換字卡
         const msgRecord = {
           userName: window.userName,
           status,
@@ -1107,7 +1141,7 @@
         };
         const earlyMsgPromise = sendSelfMessageWithRetry(msgRecord, 3);
 
-        clearInterval(loadingTimer);
+        await loading.finish();
         stopLoading();
 
         if (Array.isArray(apiData.todayRecords)) {
@@ -1120,7 +1154,7 @@
         await showClockResultAndSendMsg(apiData, status, isMakeup, msgRecord, earlyMsgPromise);
 
       } catch (error) {
-        clearInterval(loadingTimer);
+        loading.cancel();
         stopLoading();
         await ensureSwal();
         Swal.fire({
@@ -1131,7 +1165,6 @@
           customClass: { popup: "custom-swal-popup" }
         });
       } finally {
-        clearInterval(loadingTimer);
         window.isSubmitting = false;
         await updateStatus(false);
       }
