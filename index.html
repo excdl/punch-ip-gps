@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>智能打卡系統</title>
-  <!-- 預先建立連線，加速 TLS 握手 -->
+  <!-- 預先建立連線，加速 DNS 與 TLS 握手 -->
   <link rel="preconnect" href="https://script.google.com" crossorigin>
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
   <link rel="preconnect" href="https://static.line-scdn.net" crossorigin>
@@ -13,10 +13,13 @@
   <link rel="dns-prefetch" href="https://ipv4.icanhazip.com">
   <link rel="dns-prefetch" href="https://api4.ipify.org">
 
-  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <!-- 非阻塞載入外部腳本，讓畫面與 IP/GPS 初始化 0ms 立即啟動 -->
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11" defer></script>
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js" async onload="window.__onLiffScriptLoaded && window.__onLiffScriptLoaded()" onerror="window.__onLiffScriptError && window.__onLiffScriptError()"></script>
+
   <style>
     * { box-sizing: border-box; }
+    html, body, button { touch-action: manipulation; }
     body {
       font-family: Arial, "Noto Sans TC", sans-serif;
       background: #f0f4f8;
@@ -58,7 +61,10 @@
       border: none;
       cursor: pointer;
       color: white;
-      transition: all 0.2s;
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+    .buttons-container button:not(:disabled):active {
+      transform: scale(0.96);
     }
     #btnStart { background: linear-gradient(135deg, #ff9f43, #ee5253); }
     #btnEnd { background: linear-gradient(135deg, #3498db, #2980b9); }
@@ -248,6 +254,8 @@
     window.userId = "";
     window.userName = "";
     window.allowRemote = false;
+    window.remoteVerified = false;
+    window.remoteVerifyPromise = null;
     window.userReady = false;
     window.isSubmitting = false;
     window.currentIP = "";
@@ -257,6 +265,7 @@
     window.gpsWatchId = null;
     window.liffInitialized = false;
     window.liffInitPromise = null;
+    window.cachedChatPermState = null;
 
     function updateDateTime() {
       dateTime.textContent = new Date().toLocaleString("zh-TW", { hour12: false });
@@ -270,6 +279,30 @@
       btnStart.textContent = startText;
       btnEnd.textContent = endText;
       window.userReady = !locked;
+    }
+
+    function ensureSwal(timeoutMs = 3000) {
+      if (typeof Swal !== "undefined") return Promise.resolve(true);
+      return new Promise(resolve => {
+        const start = Date.now();
+        const timer = setInterval(() => {
+          if (typeof Swal !== "undefined") {
+            clearInterval(timer);
+            resolve(true);
+          } else if (Date.now() - start >= timeoutMs) {
+            clearInterval(timer);
+            resolve(false);
+          }
+        }, 25);
+      });
+    }
+
+    async function showSimpleAlert(icon, title, text) {
+      const ok = await ensureSwal();
+      if (ok) {
+        return Swal.fire({ icon, title, text, confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+      }
+      alert(`${title}\n${text}`);
     }
 
     function isValidIPv4(ip) {
@@ -322,7 +355,6 @@
         const text = await res.text();
         const ip = ep.parse(text);
         if (!isValidIPv4(ip)) throw new Error("Invalid IPv4");
-        // 勝出後立刻中止其他還在跑的請求，節省手機連線資源
         controllers.forEach((c, i) => { if (i !== idx) c.abort(); });
         return ip;
       });
@@ -357,7 +389,6 @@
           sessionStorage.setItem(IP_CACHE_KEY, JSON.stringify({ ip, ts: Date.now() }));
           return ip;
         } catch (_) {
-          // 備援：若純 IPv4 端點皆異常（例如極少數純 IPv6 網路），退回通用端點
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 1500);
           try {
@@ -439,7 +470,7 @@
       }
     }
 
-    // ====== GPS 預熱與秒取系統（僅對異地權限者啟用） ======
+    // ====== GPS 預熱與秒取系統 ======
     function saveGeo(position, highAccuracy) {
       const lat = position?.coords?.latitude;
       const lng = position?.coords?.longitude;
@@ -447,7 +478,6 @@
       const accuracy = position.coords.accuracy || 9999;
       const now = Date.now();
 
-      // 20 秒內若有更精準的定位，不讓低精度覆蓋高精度
       if (
         window.cachedGeo &&
         (now - window.cachedGeo.ts) < 20000 &&
@@ -462,7 +492,6 @@
 
     function startGpsWarmup() {
       if (!navigator.geolocation) return;
-      // 1. 先以基地台/Wi-Fi 快速預熱（通常 100~300ms 完成）
       if (!window.cachedGeo || (Date.now() - window.cachedGeo.ts) > 30000) {
         navigator.geolocation.getCurrentPosition(
           pos => saveGeo(pos, false),
@@ -470,7 +499,6 @@
           { enableHighAccuracy: false, timeout: 1500, maximumAge: 60000 }
         );
       }
-      // 2. 同時背景持續精準追蹤，點擊打卡當下 0ms 取用
       if (window.gpsWatchId === null) {
         window.gpsWatchId = navigator.geolocation.watchPosition(
           pos => saveGeo(pos, true),
@@ -488,7 +516,6 @@
     }
 
     function getFastGeoLocation(maxWaitMs = 1500) {
-      // 1. 已有 60 秒內的背景預熱座標 -> 0ms 秒回傳
       if (window.cachedGeo && (Date.now() - window.cachedGeo.ts) < GEO_CACHE_TTL_MS) {
         return Promise.resolve({ lat: window.cachedGeo.lat, lng: window.cachedGeo.lng });
       }
@@ -496,7 +523,6 @@
         return Promise.resolve({ lat: "", lng: "" });
       }
 
-      // 2. 尚未預熱完成（使用者極速秒點）：雙軌競速 + 失敗快放行
       return new Promise(resolve => {
         let settled = false;
         let failCount = 0;
@@ -525,7 +551,6 @@
           );
         }, maxWaitMs);
 
-        // 快速定位（Wi-Fi / 基地台）
         navigator.geolocation.getCurrentPosition(
           pos => {
             saveGeo(pos, false);
@@ -535,7 +560,6 @@
           { enableHighAccuracy: false, timeout: maxWaitMs, maximumAge: 60000 }
         );
 
-        // 高精度定位（若系統已有快取或戶外秒鎖即勝出）
         navigator.geolocation.getCurrentPosition(
           pos => {
             saveGeo(pos, true);
@@ -554,6 +578,8 @@
 
       if (isCompany) {
         window.allowRemote = false;
+        window.remoteVerified = true;
+        window.remoteVerifyPromise = null;
         stopGpsWarmup();
         statusInfo.textContent = "有效打卡區";
         statusInfo.style.background = "#2ecc71";
@@ -568,31 +594,46 @@
         return;
       }
 
-      // 若上次已知具異地權限，先在背景預熱 GPS（仍等待後端確認才解鎖）
       const remoteCacheKey = `cached_allowRemote_${window.userId}`;
-      if (localStorage.getItem(remoteCacheKey) === "1") {
-        startGpsWarmup();
-      }
+      const hasOptimisticRemote = localStorage.getItem(remoteCacheKey) === "1";
 
-      try {
-        const result = await fetchJson(`${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(window.userId)}`, {}, 6000);
-        window.allowRemote = result.allowed === true;
-        localStorage.setItem(remoteCacheKey, window.allowRemote ? "1" : "0");
-      } catch (error) {
-        window.allowRemote = false;
-      }
-
-      if (window.allowRemote) {
+      // 曾經有異地權限者：樂觀秒解鎖 + 立即背景預熱 GPS，同時向 GAS 真實複驗
+      if (hasOptimisticRemote) {
+        window.allowRemote = true;
+        window.remoteVerified = false;
         startGpsWarmup();
         statusInfo.textContent = "有效打卡區（異地）";
         statusInfo.style.background = "#2ecc71";
         setButtonsLock(false, "上班", "下班");
-      } else {
-        stopGpsWarmup();
-        statusInfo.textContent = "無效打卡區";
-        statusInfo.style.background = "#e74c3c";
-        setButtonsLock(true, "上班", "下班");
       }
+
+      const verifyTask = (async () => {
+        try {
+          const result = await fetchJson(`${API_ENDPOINT}?action=checkRemote&userId=${encodeURIComponent(window.userId)}`, {}, 6000);
+          window.allowRemote = result.allowed === true;
+          window.remoteVerified = true;
+          localStorage.setItem(remoteCacheKey, window.allowRemote ? "1" : "0");
+        } catch (error) {
+          window.allowRemote = false;
+          window.remoteVerified = false;
+        }
+
+        if (window.allowRemote) {
+          startGpsWarmup();
+          statusInfo.textContent = "有效打卡區（異地）";
+          statusInfo.style.background = "#2ecc71";
+          setButtonsLock(false, "上班", "下班");
+        } else {
+          stopGpsWarmup();
+          statusInfo.textContent = "無效打卡區";
+          statusInfo.style.background = "#e74c3c";
+          setButtonsLock(true, "上班", "下班");
+        }
+        return window.allowRemote;
+      })();
+
+      window.remoteVerifyPromise = verifyTask;
+      await verifyTask;
     }
 
     function startLoading(status) {
@@ -680,30 +721,39 @@
       updateTodayRecords(true);
     }
 
-    // ====== LIFF 初始化保護（避免按鈕先解鎖造成競態） ======
-    function initLiffOnce() {
-      if (typeof liff === "undefined") {
-        return Promise.reject(new Error("LIFF SDK 尚未載入"));
-      }
-      if (window.liffInitialized) {
-        return Promise.resolve(true);
-      }
+    // ====== LIFF 非同步等待與預熱 ======
+    function waitForLiffSdk(timeoutMs = 8000) {
+      if (typeof liff !== "undefined") return Promise.resolve(true);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("LIFF SDK 載入逾時")), timeoutMs);
+        window.__onLiffScriptLoaded = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        window.__onLiffScriptError = () => {
+          clearTimeout(timer);
+          reject(new Error("LIFF SDK 載入失敗"));
+        };
+      });
+    }
+
+    async function initLiffOnce() {
+      if (window.liffInitialized) return true;
       if (!window.liffInitPromise) {
-        window.liffInitPromise = liff.init({ liffId: LIFF_ID })
-          .then(() => {
-            window.liffInitialized = true;
-            return true;
-          })
-          .catch(err => {
-            window.liffInitPromise = null;
-            throw err;
-          });
+        window.liffInitPromise = (async () => {
+          await waitForLiffSdk(8000);
+          await liff.init({ liffId: LIFF_ID });
+          window.liffInitialized = true;
+          return true;
+        })().catch(err => {
+          window.liffInitPromise = null;
+          throw err;
+        });
       }
       return window.liffInitPromise;
     }
 
     async function ensureLiffReady(timeoutMs = 8000) {
-      if (typeof liff === "undefined") return false;
       if (window.liffInitialized) return true;
       try {
         await Promise.race([
@@ -717,19 +767,33 @@
       }
     }
 
-    // ====== 檢查並請求 chat_message.write 權限 ======
+    // ====== 背景預檢 chat_message.write 權限 ======
+    async function precheckChatWritePermission() {
+      try {
+        if (window.liffInitialized && liff.isInClient() && liff.permission && typeof liff.permission.query === "function") {
+          const perm = await liff.permission.query("chat_message.write");
+          window.cachedChatPermState = perm.state;
+        }
+      } catch (_) {}
+    }
+
     async function ensureChatWritePermission() {
+      if (window.cachedChatPermState === "granted") {
+        return { ok: true };
+      }
       if (!liff.permission || typeof liff.permission.query !== "function") {
         return { ok: true };
       }
       try {
         const perm = await liff.permission.query("chat_message.write");
+        window.cachedChatPermState = perm.state;
         if (perm.state === "granted") {
           return { ok: true };
         }
         if (perm.state === "prompt") {
           await liff.permission.requestAll();
           const recheck = await liff.permission.query("chat_message.write");
+          window.cachedChatPermState = recheck.state;
           return { ok: recheck.state === "granted", state: recheck.state };
         }
         return { ok: false, state: perm.state };
@@ -855,11 +919,12 @@
           }
 
           if (errCode === "403" || errCode === "FORBIDDEN" || /permission|grant/i.test(errMsg)) {
+            window.cachedChatPermState = null;
             return { sent: false, reason: "forbidden_context", detail: `${errCode} ${errMsg}`.trim() };
           }
 
           if (attempt < maxRetries) {
-            await new Promise(r => setTimeout(r, 350 * (attempt + 1)));
+            await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
           }
         }
       }
@@ -930,7 +995,7 @@
             statusBox.style.background = "#ecfdf5";
             statusBox.style.color = "#047857";
             statusBox.innerHTML = "✅ LINE 打卡通知已送出";
-            setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 1200);
+            setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 700);
           } else {
             renderMsgFailureBox(statusBox, retryRes, msgRecord);
           }
@@ -940,24 +1005,27 @@
     }
 
     async function showClockResultAndSendMsg(apiData, status, isMakeup, msgRecord) {
-      Swal.fire({
-        icon: "success",
-        title: isMakeup ? "🎉 補打卡成功！" : "🎉 打卡成功！",
-        html: `
-          <div style="font-size:16px;margin-top:8px;">
-            <strong>打卡時間：</strong><br>
-            <span style="color:#2980b9;font-size:18px;font-weight:bold;">${escapeHtml(apiData.date || "")} ${escapeHtml(apiData.time || "")}</span>
-          </div>
-          <div id="msgSendStatus" class="msg-status-box">
-            ⏳ 正在傳送 LINE 打卡通知...
-          </div>
-        `,
-        showConfirmButton: false,
-        allowOutsideClick: false,
-        allowEscapeKey: false,
-        backdrop: "rgba(0,0,0,0.5)",
-        customClass: { popup: "custom-swal-popup" }
-      });
+      const swalReady = await ensureSwal(2500);
+      if (swalReady) {
+        Swal.fire({
+          icon: "success",
+          title: isMakeup ? "🎉 補打卡成功！" : "🎉 打卡成功！",
+          html: `
+            <div style="font-size:16px;margin-top:8px;">
+              <strong>打卡時間：</strong><br>
+              <span style="color:#2980b9;font-size:18px;font-weight:bold;">${escapeHtml(apiData.date || "")} ${escapeHtml(apiData.time || "")}</span>
+            </div>
+            <div id="msgSendStatus" class="msg-status-box">
+              ⏳ 正在傳送 LINE 打卡通知...
+            </div>
+          `,
+          showConfirmButton: false,
+          allowOutsideClick: false,
+          allowEscapeKey: false,
+          backdrop: "rgba(0,0,0,0.5)",
+          customClass: { popup: "custom-swal-popup" }
+        });
+      }
 
       const res = await sendSelfMessageWithRetry(msgRecord, 2);
       const statusBox = document.getElementById("msgSendStatus");
@@ -968,9 +1036,14 @@
           statusBox.style.color = "#047857";
           statusBox.innerHTML = "✅ LINE 打卡通知已送出";
         }
-        setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 1500);
+        if (swalReady && Swal.isVisible()) {
+          Swal.update({ allowOutsideClick: true, allowEscapeKey: true });
+          setTimeout(() => { if (Swal.isVisible()) Swal.close(); }, 700);
+        }
       } else {
-        renderMsgFailureBox(statusBox, res, msgRecord);
+        if (swalReady) {
+          renderMsgFailureBox(statusBox, res, msgRecord);
+        }
       }
     }
 
@@ -978,12 +1051,12 @@
       if (window.isSubmitting) return;
 
       if (!window.userId) {
-        Swal.fire({ icon: "warning", title: "提示", text: "尚未取得 LINE 使用者資訊，請稍候再試。", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+        await showSimpleAlert("warning", "提示", "尚未取得 LINE 使用者資訊，請稍候再試。");
         return;
       }
 
       if (!window.userReady && !isMakeup) {
-        Swal.fire({ icon: "warning", title: "目前無法打卡", text: "目前為無效打卡區，無法打卡！", confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+        await showSimpleAlert("warning", "目前無法打卡", "目前為無效打卡區，無法打卡！");
         return;
       }
 
@@ -993,17 +1066,20 @@
       const loading = startLoading(status);
       let loadingProgress = 0;
       const loadingTimer = setInterval(() => {
-        loadingProgress = Math.min(loadingProgress + 0.04, 0.9);
+        loadingProgress = Math.min(loadingProgress + 0.06, 0.92);
         updateLoading(loadingProgress, loading.circumference);
-      }, 100);
+      }, 80);
 
       try {
-        // IP 與 GPS 並行取得（快取命中時皆為 0ms）
+        // IP、GPS 與（若有）背景異地權限複驗 全並行處理
         const ipPromise = preloadIP(false);
         const needGeoNow = !isMakeup && window.allowRemote && !COMPANY_IPS.includes(window.currentIP);
         const geoPromise = needGeoNow ? getFastGeoLocation(1500) : Promise.resolve({ lat: "", lng: "" });
+        const remoteCheckPromise = (!isMakeup && !COMPANY_IPS.includes(window.currentIP) && !window.remoteVerified && window.remoteVerifyPromise)
+          ? window.remoteVerifyPromise
+          : Promise.resolve(window.allowRemote);
 
-        const [ip, initialGeo] = await Promise.all([ipPromise, geoPromise]);
+        const [ip, initialGeo] = await Promise.all([ipPromise, geoPromise, remoteCheckPromise]);
         const isCompany = COMPANY_IPS.includes(ip);
 
         if (!isMakeup && !isCompany && !window.allowRemote) {
@@ -1050,17 +1126,29 @@
       } catch (error) {
         clearInterval(loadingTimer);
         stopLoading();
-        Swal.fire({
-          icon: "error",
-          title: "打卡失敗",
-          html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(error.message || "網路連線異常")}</div>`,
-          confirmButtonText: "確定",
-          customClass: { popup: "custom-swal-popup" }
-        });
+        const swalReady = await ensureSwal(2500);
+        if (swalReady) {
+          Swal.fire({
+            icon: "error",
+            title: "打卡失敗",
+            html: `<div style="color:#c0392b;font-weight:bold;line-height:1.7;">${escapeHtml(error.message || "網路連線異常")}</div>`,
+            confirmButtonText: "確定",
+            customClass: { popup: "custom-swal-popup" }
+          });
+        } else {
+          alert(`打卡失敗：${error.message || "網路連線異常"}`);
+        }
       } finally {
         clearInterval(loadingTimer);
         window.isSubmitting = false;
-        await updateStatus(false);
+        // 直接依目前有效狀態秒恢復按鈕，不卡住 UI
+        if (COMPANY_IPS.includes(window.currentIP)) {
+          setButtonsLock(false, "上班", "下班");
+        } else if (window.allowRemote) {
+          setButtonsLock(false, "上班", "下班");
+        } else {
+          updateStatus(false);
+        }
       }
     }
 
@@ -1079,7 +1167,6 @@
       window.location.href = "https://script.google.com/macros/s/AKfycbyxXrvVxfgwrI-SdXM03QEYxEpG-xqyjVQcxdNz1IBK3DtFC-kUFjHhRaNtgXNU-Mdu/exec";
     };
 
-    // 視窗切換與網路異動自動刷新狀態 / 節省電力
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         stopGpsWarmup();
@@ -1109,13 +1196,13 @@
       });
     }
 
-    // ====== 頁面初始化（全並行秒開架構） ======
+    // ====== 頁面初始化（零阻塞秒開架構） ======
     async function bootstrap() {
       statusInfo.textContent = "系統初始化中...";
       statusInfo.style.background = "#95a5a6";
       setButtonsLock(true, "同步中...", "同步中...");
 
-      // 1. 立即同步顯示快取資訊，並第一時間發起極速 IP 競速
+      // 1. 立即同步顯示快取人員與今日紀錄，同時起跑 IP 競速
       loadUserFromCache();
       const ipPromise = preloadIP(false);
 
@@ -1124,11 +1211,9 @@
       let earlyRecordsPromise = null;
 
       if (cachedUid) {
-        // 有快取 UID 時，直接起跑狀態檢查與今日紀錄（同時順便喚醒 GAS）
         earlyStatusPromise = updateStatus(false);
         earlyRecordsPromise = updateTodayRecords(false);
       } else {
-        // 首次開啟無 UID：先 ping 喚醒 GAS 後端
         fetch(`${API_ENDPOINT}?action=ping`, { cache: "no-store" }).catch(() => {});
       }
 
@@ -1139,6 +1224,9 @@
           liff.login();
           return;
         }
+
+        // 背景預檢發訊權限，打卡完秒回傳
+        precheckChatWritePermission();
 
         const [profile] = await Promise.all([liff.getProfile(), ipPromise]);
         const newUid = profile.userId;
