@@ -19,7 +19,10 @@
 
   <style>
     * { box-sizing: border-box; }
-    html, body, button { touch-action: manipulation; }
+    html, body, button {
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
     body {
       font-family: Arial, "Noto Sans TC", sans-serif;
       background: #f0f4f8;
@@ -61,6 +64,7 @@
       border: none;
       cursor: pointer;
       color: white;
+      user-select: none;
       transition: transform 0.08s ease, opacity 0.15s ease;
     }
     .buttons-container button:not(:disabled):active {
@@ -68,7 +72,11 @@
     }
     #btnStart { background: linear-gradient(135deg, #ff9f43, #ee5253); }
     #btnEnd { background: linear-gradient(135deg, #3498db, #2980b9); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
 
     /* 今日紀錄 */
     #todayRecordsContainer {
@@ -134,6 +142,7 @@
       width: 100%;
       cursor: pointer;
       border: none;
+      user-select: none;
     }
 
     /* SweetAlert */
@@ -238,6 +247,10 @@
     const IP_CACHE_KEY = "myIPData";
     const IP_TTL_MS = 30 * 1000;
     const GEO_CACHE_TTL_MS = 60 * 1000;
+    const CLICK_DEBOUNCE_MS = 800;           // 領先防抖：800ms 內忽略重複連點
+    const POST_SUCCESS_COOLDOWN_MS = 1500;   // 打卡成功後按鈕冷卻時間
+    const SAME_STATUS_GUARD_MS = 5000;       // 5 秒內防止同狀態重複打卡
+    const RECORDS_REFRESH_DEBOUNCE_MS = 1000;
     const ALLOWED_CHAT_TYPES = ["utou", "group", "room"];
 
     const userInfo = document.getElementById("userInfo");
@@ -258,6 +271,11 @@
     window.remoteVerifyPromise = null;
     window.userReady = false;
     window.isSubmitting = false;
+    window.isNavigating = false;
+    window.lastClockTriggerTs = 0;
+    window.lastSuccessClock = { status: "", ts: 0 };
+    window.cooldownTimer = null;
+    window.lastRecordsRefreshTs = 0;
     window.currentIP = "";
     window.ipInFlightPromise = null;
     window.lastStatusCheckTs = 0;
@@ -274,11 +292,30 @@
     setInterval(updateDateTime, 1000);
 
     function setButtonsLock(locked, startText = "上班", endText = "下班") {
-      btnStart.disabled = locked || window.isSubmitting;
-      btnEnd.disabled = locked || window.isSubmitting;
+      const shouldDisable = locked || window.isSubmitting || !!window.cooldownTimer;
+      btnStart.disabled = shouldDisable;
+      btnEnd.disabled = shouldDisable;
       btnStart.textContent = startText;
       btnEnd.textContent = endText;
       window.userReady = !locked;
+    }
+
+    function restoreButtonsState() {
+      if (window.cooldownTimer || window.isSubmitting) return;
+      if (COMPANY_IPS.includes(window.currentIP) || window.allowRemote) {
+        setButtonsLock(false, "上班", "下班");
+      } else {
+        updateStatus(false);
+      }
+    }
+
+    function startPostSuccessCooldown() {
+      if (window.cooldownTimer) clearTimeout(window.cooldownTimer);
+      setButtonsLock(true, "上班", "下班");
+      window.cooldownTimer = setTimeout(() => {
+        window.cooldownTimer = null;
+        restoreButtonsState();
+      }, POST_SUCCESS_COOLDOWN_MS);
     }
 
     function ensureSwal(timeoutMs = 3000) {
@@ -297,10 +334,17 @@
       });
     }
 
-    async function showSimpleAlert(icon, title, text) {
+    async function showSimpleAlert(icon, title, text, extraOpts = {}) {
       const ok = await ensureSwal();
       if (ok) {
-        return Swal.fire({ icon, title, text, confirmButtonText: "確定", customClass: { popup: "custom-swal-popup" } });
+        return Swal.fire({
+          icon,
+          title,
+          text,
+          confirmButtonText: "確定",
+          customClass: { popup: "custom-swal-popup" },
+          ...extraOpts
+        });
       }
       alert(`${title}\n${text}`);
     }
@@ -717,6 +761,9 @@
     }
 
     function refreshTodayRecords() {
+      const now = Date.now();
+      if ((now - window.lastRecordsRefreshTs) < RECORDS_REFRESH_DEBOUNCE_MS) return;
+      window.lastRecordsRefreshTs = now;
       todayRecords.innerHTML = `<div class="records-empty">正在更新紀錄…</div>`;
       updateTodayRecords(true);
     }
@@ -971,7 +1018,14 @@
           <button id="btnReloadPage" class="btn-retry-msg">重新載入頁面</button>
         `;
         const reloadBtn = document.getElementById("btnReloadPage");
-        if (reloadBtn) reloadBtn.onclick = () => location.reload();
+        if (reloadBtn) {
+          reloadBtn.onclick = () => {
+            if (reloadBtn.disabled) return;
+            reloadBtn.disabled = true;
+            reloadBtn.textContent = "載入中...";
+            location.reload();
+          };
+        }
         Swal.update({ showConfirmButton: true, confirmButtonText: "關閉", allowOutsideClick: true });
         return;
       } else {
@@ -988,6 +1042,7 @@
       const retryBtn = document.getElementById("btnRetryLineMsg");
       if (retryBtn) {
         retryBtn.onclick = async () => {
+          if (retryBtn.disabled) return;
           retryBtn.disabled = true;
           retryBtn.textContent = "傳送中...";
           const retryRes = await sendSelfMessageWithRetry(msgRecord, 1);
@@ -1048,19 +1103,45 @@
     }
 
     async function performClockIn(status, customDate = "", customTime = "", isMakeup = false) {
-      if (window.isSubmitting) return;
+      const now = Date.now();
+
+      // 1. 同步防連點與領先防抖（800ms 內忽略重複點擊，首下 0ms 立即觸發）
+      if (window.isSubmitting || window.cooldownTimer) return;
+      if ((now - window.lastClockTriggerTs) < CLICK_DEBOUNCE_MS) return;
+      window.lastClockTriggerTs = now;
+
+      // 2. 5 秒內防止同狀態重複打卡誤觸
+      if (!isMakeup && window.lastSuccessClock.status === status && (now - window.lastSuccessClock.ts) < SAME_STATUS_GUARD_MS) {
+        await showSimpleAlert("info", "請勿重複點選", `剛已完成「${status}」打卡，請稍候再操作。`, {
+          timer: 1400,
+          showConfirmButton: false
+        });
+        return;
+      }
+
+      // 3. 立即同步上鎖，避免提示彈窗期間連點疊加
+      window.isSubmitting = true;
 
       if (!window.userId) {
-        await showSimpleAlert("warning", "提示", "尚未取得 LINE 使用者資訊，請稍候再試。");
+        try {
+          await showSimpleAlert("warning", "提示", "尚未取得 LINE 使用者資訊，請稍候再試。");
+        } finally {
+          window.isSubmitting = false;
+          restoreButtonsState();
+        }
         return;
       }
 
       if (!window.userReady && !isMakeup) {
-        await showSimpleAlert("warning", "目前無法打卡", "目前為無效打卡區，無法打卡！");
+        try {
+          await showSimpleAlert("warning", "目前無法打卡", "目前為無效打卡區，無法打卡！");
+        } finally {
+          window.isSubmitting = false;
+          restoreButtonsState();
+        }
         return;
       }
 
-      window.isSubmitting = true;
       setButtonsLock(true, "打卡中...", "打卡中...");
 
       const loading = startLoading(status);
@@ -1070,6 +1151,7 @@
         updateLoading(loadingProgress, loading.circumference);
       }, 80);
 
+      let clockSucceeded = false;
       try {
         // IP、GPS 與（若有）背景異地權限複驗 全並行處理
         const ipPromise = preloadIP(false);
@@ -1103,6 +1185,9 @@
         if (!apiData || apiData.success !== true) {
           throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
+
+        clockSucceeded = true;
+        window.lastSuccessClock = { status, ts: Date.now() };
 
         updateLoading(1, loading.circumference);
         clearInterval(loadingTimer);
@@ -1141,13 +1226,10 @@
       } finally {
         clearInterval(loadingTimer);
         window.isSubmitting = false;
-        // 直接依目前有效狀態秒恢復按鈕，不卡住 UI
-        if (COMPANY_IPS.includes(window.currentIP)) {
-          setButtonsLock(false, "上班", "下班");
-        } else if (window.allowRemote) {
-          setButtonsLock(false, "上班", "下班");
+        if (clockSucceeded) {
+          startPostSuccessCooldown();
         } else {
-          updateStatus(false);
+          restoreButtonsState();
         }
       }
     }
@@ -1164,8 +1246,23 @@
     btnStart.onclick = () => { performClockIn("上班"); };
     btnEnd.onclick = () => { performClockIn("下班"); };
     btnApprove.onclick = () => {
+      if (window.isNavigating) return;
+      window.isNavigating = true;
+      btnApprove.disabled = true;
+      btnApprove.textContent = "載入簽核頁...";
       window.location.href = "https://script.google.com/macros/s/AKfycbyxXrvVxfgwrI-SdXM03QEYxEpG-xqyjVQcxdNz1IBK3DtFC-kUFjHhRaNtgXNU-Mdu/exec";
+      setTimeout(() => {
+        window.isNavigating = false;
+        btnApprove.disabled = false;
+        btnApprove.textContent = "查看｜簽核";
+      }, 3000);
     };
+
+    window.addEventListener("pageshow", () => {
+      window.isNavigating = false;
+      btnApprove.disabled = false;
+      btnApprove.textContent = "查看｜簽核";
+    });
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
@@ -1202,7 +1299,6 @@
       statusInfo.style.background = "#95a5a6";
       setButtonsLock(true, "同步中...", "同步中...");
 
-      // 1. 立即同步顯示快取人員與今日紀錄，同時起跑 IP 競速
       loadUserFromCache();
       const ipPromise = preloadIP(false);
 
@@ -1225,7 +1321,6 @@
           return;
         }
 
-        // 背景預檢發訊權限，打卡完秒回傳
         precheckChatWritePermission();
 
         const [profile] = await Promise.all([liff.getProfile(), ipPromise]);
