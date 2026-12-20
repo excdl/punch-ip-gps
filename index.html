@@ -19,10 +19,12 @@
   <link rel="preload" href="https://static.line-scdn.net/liff/edge/2/sdk.js" as="script">
   <script defer src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 
-  <!-- t=0ms：不等 DOM 與外部腳本下載，立刻喚醒 GAS 並搶發權限檢查 -->
+  <!-- t=0ms：統一設定 GAS 部署網址，並立刻喚醒 GAS 與搶發權限檢查 -->
   <script>
     (function() {
       var api = "https://script.google.com/macros/s/AKfycbzpz7vYxivNoQp4AnWEjXeUCN0PUDiu7sPlGm78Z5C6kJ5jfEEqV5Xn-SMUiQO_Fdgv/exec";
+      window.__API_ENDPOINT = api;
+
       var uid = "";
       try { uid = localStorage.getItem("cached_userId") || ""; } catch (_) {}
       if (uid) {
@@ -159,7 +161,7 @@
     }
 
     /* SweetAlert */
-    .swal2-show { animation-duration: 0.08s !important; }
+    .swal2-show { animation-duration: 0.1s !important; }
     .swal2-hide { animation-duration: 0.08s !important; }
     .swal2-popup.custom-swal-popup {
       border-radius: 20px !important;
@@ -210,9 +212,12 @@
       text-decoration: none;
     }
 
-    /* Loading（移除高耗能 backdrop-filter 與衝突的 CSS transition，由 rAF 60fps 直驅） */
+    /* Loading：常駐 flex 並以 opacity/visibility 切換，避免 display:none 造成的版面重排與掉幀 */
     #countdownWrapper {
-      display: none;
+      display: flex;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
       position: fixed;
       inset: 0;
       width: 100vw;
@@ -223,6 +228,13 @@
       justify-content: center;
       align-items: center;
       transform: translateZ(0);
+      contain: layout style paint;
+      transition: opacity 0.14s ease-out, visibility 0.14s ease-out;
+    }
+    #countdownWrapper.show {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
     }
     #countdownWrapper svg {
       transform: translateZ(0);
@@ -272,7 +284,7 @@
   <!-- 畫面骨架完成後再引入並執行 SDK，確保 0ms 首屏渲染 -->
   <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <script>
-    const API_ENDPOINT = "https://script.google.com/macros/s/AKfycbzpz7vYxivNoQp4AnWEjXeUCN0PUDiu7sPlGm78Z5C6kJ5jfEEqV5Xn-SMUiQO_Fdgv/exec";
+    const API_ENDPOINT = window.__API_ENDPOINT;
     const COMPANY_IPS  = ["220.134.112.245", "114.34.60.48", "27.247.0.222"];
     const MANAGERS = ["U76174e2a9654ab2c7b1f037b28cb6c86", "U7fdf4fbd467b9a93a23fac01ed03351b"];
     const LIFF_ID = "2010795326-ID1oydWL";
@@ -291,6 +303,7 @@
     const btnApprove = document.getElementById("btnApprove");
     const loadingWrapper = document.getElementById("countdownWrapper");
     const loadingCircle = document.getElementById("circleProgress");
+    const countdownText = document.getElementById("countdownText");
 
     window.userId = "";
     window.userName = "";
@@ -313,7 +326,10 @@
     let lastVisibilityCheckTs = 0;
 
     function updateDateTime() {
-      dateTime.textContent = new Date().toLocaleString("zh-TW", { hour12: false });
+      const d = new Date();
+      dateTime.textContent =
+        `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ` +
+        `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
     }
     updateDateTime();
     setInterval(updateDateTime, 1000);
@@ -662,26 +678,26 @@
       }
     });
 
-    // ====== 60fps 漸近式圓圈進度（永遠不卡 90%，90ms 順滑滿圈收尾） ======
+    // ====== 極致順滑圓圈進度（首幀對齊起點 + 平緩漸近 + 220ms 順滑滿圈收尾） ======
     function startLoading(status) {
-      loadingWrapper.style.display = "flex";
-      loadingWrapper.style.opacity = "1";
-      document.getElementById("countdownText").textContent = status === "上班" ? "上班打卡中..." : "下班打卡中...";
+      countdownText.textContent = status === "上班" ? "上班打卡中..." : "下班打卡中...";
       const radius = 50;
       const circumference = 2 * Math.PI * radius;
       loadingCircle.style.strokeDasharray = circumference;
       loadingCircle.style.strokeDashoffset = circumference;
       loadingCircle.style.stroke = status === "下班" ? "#2ecc71" : "#3498db";
+      loadingWrapper.classList.add("show");
 
-      const startTime = performance.now();
+      let startTime = null;
       let currentProgress = 0;
       let rafId = 0;
       let stopped = false;
 
       function tick(now) {
         if (stopped) return;
+        if (startTime === null) startTime = now;
         const elapsed = now - startTime;
-        currentProgress = 0.96 * (1 - Math.exp(-elapsed / 900));
+        currentProgress = 0.92 * (1 - Math.exp(-elapsed / 1200));
         loadingCircle.style.strokeDashoffset = circumference * (1 - currentProgress);
         rafId = requestAnimationFrame(tick);
       }
@@ -691,13 +707,20 @@
         finish() {
           stopped = true;
           cancelAnimationFrame(rafId);
+
+          if (document.visibilityState !== "visible") {
+            loadingCircle.style.strokeDashoffset = 0;
+            return Promise.resolve();
+          }
+
           return new Promise(resolve => {
             const from = currentProgress;
-            const finStart = performance.now();
-            const duration = 90;
+            let finStart = null;
+            const duration = 220;
             function finTick(now) {
+              if (finStart === null) finStart = now;
               const t = Math.min((now - finStart) / duration, 1);
-              const eased = 1 - Math.pow(1 - t, 2);
+              const eased = 1 - Math.pow(1 - t, 3);
               const p = from + (1 - from) * eased;
               loadingCircle.style.strokeDashoffset = circumference * (1 - p);
               if (t < 1) {
@@ -716,9 +739,10 @@
       };
     }
 
-    function stopLoading() {
-      loadingWrapper.style.display = "none";
-      loadingWrapper.style.opacity = "1";
+    function stopLoading(immediate = false) {
+      loadingWrapper.classList.remove("show");
+      if (immediate) return Promise.resolve();
+      return new Promise(resolve => setTimeout(resolve, 140));
     }
 
     function fixTimeFormat(value) {
@@ -730,7 +754,9 @@
       }
       if (typeof value === "string" && value.includes("T")) {
         const d = new Date(value);
-        if (!isNaN(d)) return d.toLocaleTimeString("zh-TW", { hour12: false });
+        if (!isNaN(d)) {
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+        }
       }
       return String(value);
     }
@@ -1131,7 +1157,9 @@
           throw new Error(apiData?.message || "打卡失敗，請稍後再試");
         }
 
-        // ★ API 成功瞬間：背景立刻送出 LIFF 訊息，同時讓圈圈 90ms 順滑補滿 100% 後不掉幀切換字卡
+        // 先讓進度圈無干擾順滑補滿 100%，再於淡出期間同步送出 LIFF 訊息
+        await loading.finish();
+
         const msgRecord = {
           userName: window.userName,
           status,
@@ -1141,8 +1169,7 @@
         };
         const earlyMsgPromise = sendSelfMessageWithRetry(msgRecord, 3);
 
-        await loading.finish();
-        stopLoading();
+        await stopLoading();
 
         if (Array.isArray(apiData.todayRecords)) {
           saveTodayRecordsCache(window.userId, apiData.todayRecords);
@@ -1155,7 +1182,7 @@
 
       } catch (error) {
         loading.cancel();
-        stopLoading();
+        await stopLoading(true);
         await ensureSwal();
         Swal.fire({
           icon: "error",
