@@ -73,15 +73,11 @@
     .btn-retry-msg { margin-top: 8px; padding: 7px 14px; font-size: 13px; font-weight: bold; color: #fff; background: #e67e22; border: none; border-radius: 6px; cursor: pointer; }
     .btn-fallback-msg { margin-top: 8px; padding: 7px 14px; font-size: 13px; font-weight: bold; color: #fff; background: #06c755; border: none; border-radius: 6px; cursor: pointer; display: inline-block; text-decoration: none; }
 
-    /* 流暢純 GPU 均速轉圈遮罩（永不卡頓減速，成功即刻消失） */
+    /* 單圈倒數進度環遮罩（成功即立刻隱藏並彈窗，不等轉滿一圈） */
     #countdownWrapper { display: none; position: fixed; inset: 0; width: 100vw; height: 100vh; background: rgba(255,255,255,0.94); z-index: 999999; flex-direction: column; justify-content: center; align-items: center; }
     #countdownWrapper.show { display: flex; }
-    .ring-stage { width: 112px; height: 112px; contain: strict; }
-    .ring-spinner { width: 100%; height: 100%; animation: spinRing 0.8s linear infinite; will-change: transform; transform: translateZ(0); }
-    @keyframes spinRing {
-      from { transform: rotate(0deg) translateZ(0); }
-      to   { transform: rotate(360deg) translateZ(0); }
-    }
+    .ring-stage { width: 120px; height: 120px; contain: strict; transform: translateZ(0); }
+    #circleProgress { fill: none; stroke-width: 11; stroke-linecap: round; will-change: stroke-dashoffset; }
     #countdownText { margin-top: 15px; font-size: 17px; font-weight: bold; color: #2c3e50; text-align: center; }
     .loading-sub { margin-top: 8px; font-size: 13px; color: #7f8c8d; }
   </style>
@@ -97,9 +93,9 @@
     </div>
     <div id="countdownWrapper">
       <div class="ring-stage">
-        <svg class="ring-spinner" width="112" height="112" viewBox="0 0 120 120">
+        <svg width="120" height="120" viewBox="0 0 120 120">
           <circle cx="60" cy="60" r="48" stroke="#e9eef5" stroke-width="11" fill="none"></circle>
-          <circle id="circleProgress" cx="60" cy="60" r="48" stroke="#3498db" stroke-width="11" stroke-dasharray="210 302" stroke-linecap="round" fill="none"></circle>
+          <circle id="circleProgress" cx="60" cy="60" r="48" stroke="#3498db" stroke-width="11" fill="none" transform="rotate(-90 60 60)"></circle>
         </svg>
       </div>
       <div id="countdownText">打卡中...</div>
@@ -143,7 +139,7 @@
     window.areaReady = false; window.areaStatusError = false; window.userReady = false;
     window.isSubmitting = false; window.currentIP = ""; window.cachedGeo = null;
     window.liffInitialized = false; window.liffInitFailed = false; window.liffErrorMessage = "";
-    window.liffReadyPromise = null;
+    window.liffReadyPromise = null; window.lastAreaErrorDetail = "";
 
     let ipInflightPromise = null, permCheckPromise = null, statusReqSeq = 0, statusAppliedSeq = 0;
     let autoRecheckTimer = null, lastVisibilityCheckTs = 0, liffProfileConfirmed = false, firstStatusResolved = false;
@@ -358,6 +354,7 @@
       if (seq < statusAppliedSeq) return;
       if (COMPANY_IPS.includes(ip)) {
         statusAppliedSeq = seq; firstStatusResolved = true; window.allowRemote = false;
+        window.lastAreaErrorDetail = "";
         applyStatusUI(true, false, false); return;
       }
       if (!window.userId) {
@@ -366,14 +363,18 @@
         syncButtonsState(); return;
       }
       let checkError = false;
+      window.lastAreaErrorDetail = "";
       try {
         const result = await fetchRemotePermission(window.userId, forceRefresh);
         if (seq < statusAppliedSeq) return;
-        if (!result || typeof result !== "object") throw 0;
+        if (!result || typeof result !== "object") throw new Error("後端回傳格式異常");
         window.allowRemote = result.allowed === true;
-      } catch (_) {
+      } catch (err) {
         if (seq < statusAppliedSeq) return;
         checkError = true;
+        window.lastAreaErrorDetail = (err && err.name === "AbortError")
+          ? "連線逾時"
+          : ((err && err.message) ? err.message : "連線失敗");
       }
       statusAppliedSeq = seq; firstStatusResolved = true;
       applyStatusUI(false, window.allowRemote, checkError);
@@ -381,9 +382,9 @@
 
     statusInfo.addEventListener("click", async () => {
       if (window.liffInitFailed) {
+        const inLineApp = isInLineWebView();
         await ensureSwal();
         if (typeof Swal !== "undefined") {
-          const inLineApp = isInLineWebView();
           const result = await Swal.fire({
             icon: "error", title: "LINE 初始化失敗",
             html: `<div style="text-align:left;font-size:13px;line-height:1.6;color:#475569;word-break:break-all;"><strong>錯誤原因：</strong>${escapeHtml(window.liffErrorMessage || "未知錯誤")}<br><strong>目前 LIFF_ID：</strong>${escapeHtml(LIFF_ID)}<br><strong>目前網址：</strong>${escapeHtml(location.href)}</div>`,
@@ -406,30 +407,71 @@
             location.reload();
           }
         } else {
+          alert(`LINE 初始化失敗\n錯誤原因：${window.liffErrorMessage || "未知錯誤"}\nLIFF_ID：${LIFF_ID}\n網址：${location.href}`);
           location.reload();
         }
         return;
       }
+
       if (window.userId && !window.isSubmitting) {
-        statusInfo.textContent = "重新檢查中…"; statusInfo.style.background = "#95a5a6"; updateStatus(true);
+        statusInfo.textContent = "重新檢查中…"; statusInfo.style.background = "#95a5a6";
+        await updateStatus(true);
+        if (!window.areaReady) {
+          const ipText = window.currentIP || "無法取得（可能為網路異常或阻擋）";
+          const remoteText = window.areaStatusError
+            ? `後端查詢失敗（${escapeHtml(window.lastAreaErrorDetail || "逾時")}）`
+            : "未授權異地打卡（異地特許 ≠ 是）";
+          await safeSwalFire({
+            icon: "info",
+            title: window.areaStatusError ? "權限檢查失敗" : "無效打卡區原因",
+            html: `<div style="text-align:left;font-size:14px;line-height:1.7;color:#475569;word-break:break-all;">
+              <strong>目前偵測 IP：</strong>${escapeHtml(ipText)}<br>
+              <strong>公司網路比對：</strong>${COMPANY_IPS.includes(window.currentIP) ? "符合" : "不符合公司 IP"}<br>
+              <strong>異地打卡權限：</strong>${remoteText}<br>
+              <strong>LINE ID：</strong>${escapeHtml(window.userId)}
+            </div>`,
+            confirmButtonText: "確定",
+            customClass: { popup: "custom-swal-popup" }
+          }, `無法打卡原因\n目前 IP：${ipText}\n異地權限：${remoteText}\nLINE ID：${window.userId}`);
+        }
       }
     });
 
+    // ====== 單圈進度環：只跑 1 圈，一旦 API 成功即立刻隱藏並跳出打卡成功視窗（不等轉完一圈） ======
     function startLoading(status) {
       countdownText.textContent = status === "上班" ? "上班打卡中..." : "下班打卡中...";
       loadingSub.textContent = "請勿關閉此頁面";
+      const circumference = 2 * Math.PI * 48;
+      loadingCircle.style.strokeDasharray = circumference;
+      loadingCircle.style.strokeDashoffset = circumference;
       loadingCircle.style.stroke = status === "下班" ? "#2ecc71" : "#3498db";
       loadingWrapper.classList.add("show");
+
+      let startTime = null, rafId = 0, stopped = false;
+      function tick(now) {
+        if (stopped) return;
+        if (startTime === null) startTime = now;
+        const sec = (now - startTime) / 1000;
+        // 0~3秒順暢掃描至 ~82%，超過3秒仍溫和往 98% 推進（單圈不迴圈）
+        const progress = sec <= 3.0
+          ? 0.82 * (1 - Math.pow(1 - sec / 3.0, 1.5))
+          : 0.82 + 0.16 * (1 - Math.exp(-(sec - 3.0) / 3.5));
+        loadingCircle.style.strokeDashoffset = circumference * (1 - progress);
+        rafId = requestAnimationFrame(tick);
+      }
+      rafId = requestAnimationFrame(tick);
 
       const slowTimer = setTimeout(() => {
         if (window.isSubmitting) {
           countdownText.textContent = "正在寫入打卡紀錄...";
-          loadingSub.textContent = "請稍候，切勿關閉此頁面";
+          loadingSub.textContent = "即將完成，切勿關閉此頁面";
         }
-      }, 2500);
+      }, 2800);
 
       return {
         hideNow() {
+          stopped = true;
+          cancelAnimationFrame(rafId);
           clearTimeout(slowTimer);
           loadingWrapper.classList.remove("show");
         }
@@ -695,16 +737,16 @@
 
         const msgRecord = { userName: window.userName, status, date: apiData.date, time: apiData.time, netType: !isCompany && window.allowRemote ? "異地打卡(GPS)" : "公司網路" };
 
-        // 1. 立刻背景傳送 LINE 通知（不等待彈窗）
+        // 1. 立刻背景傳送 LINE 通知
         const earlyMsgPromise = sendSelfMessageWithRetry(msgRecord, 3);
 
-        // 2. 立刻關掉轉圈並更新今日紀錄（完全不等圈圈轉完）
+        // 2. 不等單圈轉完，0ms 立刻收起進度圈並更新今日紀錄
         loading.hideNow();
         const recordsList = Array.isArray(apiData.todayRecords) ? apiData.todayRecords : (Array.isArray(apiData.records) ? apiData.records : null);
         if (recordsList) { saveTodayRecordsCache(window.userId, recordsList); renderRecords(recordsList); }
         else { updateTodayRecords(true); }
 
-        // 3. 立刻正常跳出「打卡成功！」視窗
+        // 3. 立刻跳出「打卡成功！」彈窗
         await showClockResultAndSendMsg(apiData, status, isMakeup, msgRecord, earlyMsgPromise);
       } catch (error) {
         loading.hideNow();
